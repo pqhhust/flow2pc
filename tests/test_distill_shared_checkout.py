@@ -106,7 +106,7 @@ def test_cell_tracking_wrapper_protocol_is_opt_in_and_keeps_generic_selection():
 
 def test_st_fold1_reconstruction_proves_checkpoint_bound_content_without_runtime():
     import hashlib
-    from flow2pc.pretrain.models.mfm import st_fold1_compat
+    from flow2pc.pretrain.models.mfm.legacy_compat import st_fold1 as st_fold1_compat
 
     root = Path(__file__).resolve().parents[1]
     current = (root / "src/flow2pc/pretrain/models/mfm/snapshots.py").read_text()

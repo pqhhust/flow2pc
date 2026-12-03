@@ -1,7 +1,7 @@
 """Proven multi-GPU queue helpers recovered from the successful real-data sweeps.
 
-See docs/SCHEDULER_SOURCE.json. The controller uses nvidia-smi, never a CUDA
-memory query. These helpers do not import Torch or start workers at import time.
+The controller uses nvidia-smi, never a CUDA memory query. These helpers do not
+import Torch or start workers at import time.
 """
 
 import csv

@@ -11,7 +11,7 @@ import pytest
 import torch
 import yaml
 
-from flow2pc.distill import mfm_mmfm_direct_sampling as direct, observed_nll, runner, sampling
+from flow2pc.distill import mfm_mmfm_direct_sampling as direct, objectives as observed_nll, runner, sampling
 from flow2pc.utils.experiment import ExperimentConfig
 from flow2pc.utils.mfm_mmfm_config import validate_config, validate_resume_training
 
@@ -22,14 +22,86 @@ def test_phase2_nll_only_config_requires_explicit_objective_and_direct_selection
                  "options": {"geopath_checkpoint": "geopath.pt"}},
         dataset={"name": "mfm_snapshots"}, student={"pc_structure": "hclt"},
         training={"objective": "observed_nll_only", "init_checkpoint": "phase1/best.pt",
+                  "init_checkpoint_sha256": "a" * 64,
                   "selection_metric": "direct_w1", "validation_scope": "observed_rows",
                   "validation_population_metrics": False},
         evaluation={"enabled": False, "metric_space": "dataset"},
     )
     validate_config(config)
+    config.training.update(objective="velocity_observed_nll", observed_nll_weight=1.5)
+    validate_config(config)
+    config.training.pop("observed_nll_weight")
     config.training["objective"] = "velocity_mse"
-    with pytest.raises(ValueError, match="init_checkpoint requires NLL-only"):
+    with pytest.raises(ValueError, match="init_checkpoint requires observed NLL"):
         validate_config(config)
+
+
+def test_phase2_preflight_rejects_teacher_solver_or_population_drift(tmp_path, monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "scripts/distill_phase2.py"
+    spec = importlib.util.spec_from_file_location("distill_phase2_preflight", script)
+    phase2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(phase2)
+    monkeypatch.setattr(phase2, "_identity", lambda teacher, data: {"data": "same"})
+    monkeypatch.setattr(direct, "_metric_transform", lambda data, protocol: (None, "raw"))
+    report = {"space": "raw", "times": [0.0, 0.5],
+              "protocol": {"primary_distance": "emd_w1", "settings": {
+                  "source_split": "all", "reference_split": "all",
+                  "solver": "euler_fixed", "ode_substeps": 100}},
+              "by_time": {"1": {"source_index": 0, "reference_count": 3,
+                                "teacher_ode_emd": 0.25}}}
+    (tmp_path / "evaluation.json").write_text(json.dumps(report))
+    data = SimpleNamespace(times=torch.tensor([0.0, 0.5]),
+                           marginals=[torch.zeros(2, 1), torch.zeros(3, 1)])
+    protocol = {"selection": "direct_w1", "time_indices": [1], "source_index": 0,
+                "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100}}
+    result = phase2.match_phase1_teacher(tmp_path, {"identity": {"data": "same"}},
+                                         object(), data, protocol)
+    assert result["metric"] == "w1"
+    protocol["teacher_solver"]["solver"] = "dopri5"
+    with pytest.raises(ValueError, match="solver"):
+        phase2.match_phase1_teacher(tmp_path, {"identity": {"data": "same"}},
+                                    object(), data, protocol)
+    protocol["teacher_solver"].update(solver="euler_fixed", ode_substeps=100)
+    report["protocol"]["settings"]["reference_split"] = "validation"
+    (tmp_path / "evaluation.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="full source/reference"):
+        phase2.match_phase1_teacher(tmp_path, {"identity": {"data": "same"}},
+                                    object(), data, protocol)
+
+
+def test_phase2_gpu_poll_keeps_unreadable_pid_in_memory_budget(monkeypatch):
+    script = Path(__file__).resolve().parents[1] / "scripts/distill_phase2.py"
+    spec = importlib.util.spec_from_file_location("distill_phase2_gpu_poll", script)
+    phase2 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(phase2)
+    monkeypatch.setattr(phase2.subprocess, "check_output",
+                        lambda *args, **kwargs: "123, GPU-selected, 900\n")
+
+    original_read_bytes = Path.read_bytes
+
+    def read_bytes(path):
+        if str(path) == "/proc/123/cmdline":
+            raise FileNotFoundError("PID exited after nvidia-smi snapshot")
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert phase2.repo_gpu_processes("GPU-selected") == {123: 900}
+
+
+def test_phase2_uses_pinned_phase1_teacher_scores_without_rollout(tmp_path):
+    path = tmp_path / "evaluation.json"
+    path.write_text(json.dumps({"by_time": {"1": {"teacher_ode_emd": 0.25},
+                                             "2": {"teacher_ode_emd": 0.75}}}))
+    from flow2pc.utils.checkpoint import sha256
+    evaluation = {"phase1_teacher_report": str(path),
+                  "phase1_teacher_report_sha256": sha256(path)}
+    protocol = {"selection": "direct_w1", "time_indices": [1, 2]}
+    result = direct._phase1_baseline(evaluation, protocol)
+    assert result["w1"] == pytest.approx(0.5)
+    assert result["per_time_w1"] == {"1": 0.25, "2": 0.75}
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="changed"):
+        direct._phase1_baseline(evaluation, protocol)
 
 
 def test_observed_nll_per_dimension_has_gradient_and_rejects_nonfinite_rows():
@@ -71,6 +143,39 @@ def protocol(data):
         SimpleNamespace(metadata={"native_single_cell_provenance": {"family": "multi"}}),
         {"seed": 42, "direct_validation_samples": 5},
         {"metric_space": "teacher", "solver": "euler_fixed", "ode_substeps": 100, "batch_size": 3})
+
+
+@pytest.mark.parametrize("method", ["mfm", "mmfm"])
+def test_cite_direct_uses_temporal_holdout_without_training_rows(method):
+    data = dataset()
+    data.source_info["profile"] = "cite5"
+    teacher = SimpleNamespace(metadata=(
+        {"method": "mmfm"} if method == "mmfm"
+        else {"native_single_cell_provenance": {"family": "cite"}}))
+    selected = direct.validation_protocol(
+        data, teacher, {"seed": 42, "direct_validation_samples": 5,
+                        "selection_metric": "direct_w1"},
+        {"metric_space": "teacher", "solver": "euler_fixed", "ode_substeps": 100,
+         "batch_size": 3})
+    assert selected["profile"] == "cite5"
+    assert selected["time_indices"] == [1]
+    assert selected["source_index"] == 0
+    assert len(data.train_marginals[1]) == 0
+
+
+@pytest.mark.parametrize("method", ["mfm", "mmfm"])
+def test_cell_tracking_direct_protocol_uses_five_validation_frames(method):
+    frames = [torch.zeros(4, 2) for _ in range(115)]
+    data = SimpleNamespace(dim=2, source_info={"profile": "cell_tracking"},
+        normalization={}, times=torch.linspace(0, 1, 115), marginals=frames,
+        validation_marginals=frames, observed_indices=list(range(115)), heldout_indices=[])
+    teacher = SimpleNamespace(metadata=({"method": "mmfm"} if method == "mmfm"
+                                    else {"format": "mfm_snapshots_v1"}))
+    selected = direct.validation_protocol(data, teacher,
+        {"selection_metric": "direct_w1", "direct_validation_samples": 4},
+        {"metric_space": "dataset", "batch_size": 4})
+    assert selected["time_indices"] == [24, 49, 74, 99, 114]
+    assert selected["population_split"] == "validation"
 
 
 def test_observed_nll_never_reads_holdout_and_restores_dedicated_rng():

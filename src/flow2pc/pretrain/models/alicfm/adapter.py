@@ -8,7 +8,7 @@ from torch import nn
 
 from flow2pc.pretrain.base import validate_query
 from flow2pc.pretrain.models.alicfm.profiles import make_models
-from flow2pc.utils.checkpoint import load_teacher_artifact, sha256
+from flow2pc.utils.checkpoint import load_teacher_artifact, sha256, verify_source_provenance
 
 
 class FrozenALICFM(nn.Module):
@@ -92,14 +92,14 @@ def load(checkpoint, device="cpu"):
     payload, manifest = load_teacher_artifact(checkpoint, device)
     if manifest["method"] != "alicfm":
         raise ValueError("Artifact is not an ALI-CFM teacher")
+    expected_source, actual_source = {}, {}
     for source in manifest["source_provenance"]["files"]:
         local = Path(__file__).parent / "_source" / source["migrated_file"]
         if local.parent != Path(__file__).parent / "_source":
             raise ValueError("Invalid migrated-source path in teacher provenance")
-        if sha256(local) != source["migrated_sha256"]:
-            raise ValueError(
-                "Teacher source provenance differs from this implementation"
-            )
+        expected_source[source["migrated_file"]] = source["migrated_sha256"]
+        actual_source[source["migrated_file"]] = sha256(local) if local.is_file() else None
+    verify_source_provenance(expected_source, actual_source, "ALI-CFM source")
     config = manifest["model_config"]
     interpolant, _, field = make_models(config, device)
     field.load_state_dict(payload["cfm_model"], strict=True)

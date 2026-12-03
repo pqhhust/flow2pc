@@ -36,6 +36,11 @@ def main(argv=None):
         metavar="KEY=VALUE",
         help="Override a YAML setting, e.g. --set training.device=cuda:1",
     )
+    parser.add_argument(
+        "--strict-provenance",
+        action="store_true",
+        help="Fail fast when Python source-file SHA-256 hashes differ from checkpoint provenance",
+    )
     args = parser.parse_args(argv)
     if args.list_models or args.list_datasets:
         registry = teachers if args.list_models else datasets
@@ -53,6 +58,9 @@ def main(argv=None):
                     listing[name]["description"] += " Also available for MFM."
         print(json.dumps(listing, indent=2))
         return 0
+    previous_strict = os.environ.get("FLOW2PC_STRICT_PROVENANCE")
+    if args.strict_provenance:
+        os.environ["FLOW2PC_STRICT_PROVENANCE"] = "1"
     try:
         config = load_config(args.config, args.set)
         if isinstance(config, dict) and "experiment" in config:
@@ -97,15 +105,26 @@ def main(argv=None):
                 elif stage == "distill":
                     from flow2pc.distill.runner import run
                 else:
-                    from flow2pc.evaluation.metric_flow import evaluate_checkpoint
+                    if resolved.get("role", "student") == "teacher":
+                        from flow2pc.evaluation.pretrain_phase1 import evaluate_teacher
 
-                    print(json.dumps(evaluate_checkpoint(
-                        resolved["checkpoint"],
-                        role=resolved.get("role", "student"),
-                        output_dir=resolved.get("output_dir"),
-                        device=resolved.get("device", "cpu"),
-                        settings=resolved.get("params"),
-                    ), indent=2))
+                        result = evaluate_teacher(
+                            resolved["backend"], resolved["checkpoint"], resolved.get("output_dir"),
+                            device=resolved.get("device", "cpu"), saved_settings=resolved.get("params"),
+                            geopath_checkpoint=resolved.get("geopath_checkpoint"),
+                            data_root=resolved.get("data_root"), source_root=resolved.get("source_root"),
+                            expected_data_sha256=resolved.get("data_sha256"),
+                            expected_source_identity=resolved.get("source_identity"))
+                    else:
+                        from flow2pc.evaluation.metric_flow import evaluate_checkpoint
+
+                        result = evaluate_checkpoint(
+                            resolved["checkpoint"], role="student",
+                            output_dir=resolved.get("output_dir"),
+                            device=resolved.get("device", "cpu"),
+                            settings=resolved.get("params"),
+                            runtime_audit=resolved.get("runtime_audit", False))
+                    print(json.dumps(result, indent=2))
                     return 0
                 print(json.dumps({"output_dir": str(run(resolved))}, indent=2))
             finally:
@@ -154,6 +173,12 @@ def main(argv=None):
     ) as error:
         print(f"flow2pc: {error}", file=sys.stderr)
         return 2
+    finally:
+        if args.strict_provenance:
+            if previous_strict is None:
+                os.environ.pop("FLOW2PC_STRICT_PROVENANCE", None)
+            else:
+                os.environ["FLOW2PC_STRICT_PROVENANCE"] = previous_strict
 
 
 if __name__ == "__main__":

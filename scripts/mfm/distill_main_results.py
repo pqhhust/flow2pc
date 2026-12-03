@@ -86,26 +86,26 @@ def snapshot_record(pair_path, source):
                 record["reasons"].append("prepared dataset identity mismatch")
         if binding["source"] != source_identity(source):
             if binding["profile"] == "gom" and binding["args"]["seed_current"] == 42:
-                from flow2pc.pretrain.models.mfm.gom_seed42_compat import audit
+                from flow2pc.pretrain.models.mfm.legacy_compat import gom_seed42
 
                 try:
-                    record["source_compatibility"] = audit(
+                    record["source_compatibility"] = gom_seed42.audit(
                         pair_path, record["flow"], record["geopath"], source, binding["prepared_path"])
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     record["reasons"].append(f"GoM compatibility audit failed: {error}")
             elif binding["profile"] == "st" and record.get("heldout_indices") == [2]:
-                from flow2pc.pretrain.models.mfm.st_fold2_compat import audit
+                from flow2pc.pretrain.models.mfm.legacy_compat import st_fold2
 
                 try:
-                    record["source_compatibility"] = audit(
+                    record["source_compatibility"] = st_fold2.audit(
                         pair_path, record["flow"], record["geopath"], source, binding["prepared_path"])
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     record["reasons"].append(f"ST fold-2 compatibility audit failed: {error}")
             elif binding["profile"] == "st" and record.get("heldout_indices") == [1] and record["seed"] == 42:
-                from flow2pc.pretrain.models.mfm.st_fold1_compat import audit
+                from flow2pc.pretrain.models.mfm.legacy_compat import st_fold1
 
                 try:
-                    record["source_compatibility"] = audit(
+                    record["source_compatibility"] = st_fold1.audit(
                         pair_path, record["flow"], record["geopath"], source, binding["prepared_path"])
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     record["reasons"].append(f"ST fold-1 compatibility audit failed: {error}")
@@ -193,18 +193,16 @@ def inventory(root, source):
 
 def enable_legacy_mse_pairs(records, source):
     """Audit the two pinned seed-42 native pairs for observed-row MSE selection."""
-    from flow2pc.pretrain.models.mfm import lidar_legacy_compat, sphere_legacy_compat
+    from flow2pc.pretrain.models.mfm.legacy_compat import lidar, sphere
 
     for record in records:
-        legacy = {"lidar": lidar_legacy_compat, "sphere": sphere_legacy_compat}.get(record.get("profile"))
+        legacy = {"lidar": lidar, "sphere": sphere}.get(record.get("profile"))
         if legacy is None or record.get("kind") != "native":
             continue
-        expected_flow = legacy.FLOW if legacy is lidar_legacy_compat else legacy.FLOW_CHECKPOINT
-        if Path(record["flow"]).resolve() != expected_flow:
+        if Path(record["flow"]).resolve() != legacy.FLOW_CHECKPOINT:
             continue
         try:
-            data_root = legacy.DATA if legacy is lidar_legacy_compat else legacy.DATA_ROOT
-            compatibility = legacy.inspect(record["flow"], record["geopath"], data_root, source)
+            compatibility = legacy.inspect(record["flow"], record["geopath"], legacy.DATA_ROOT, source)
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, ImportError) as error:
             record["reasons"].append(f"Pinned seed-42 compatibility audit failed: {error}")
             continue
@@ -244,6 +242,12 @@ def make_config(record, source, destination, *, wandb_mode="online", native_prov
     if profile == "gom":
         result["evaluation"]["transport_w2_population_policy"] = "full"
         result["evaluation"]["raw_coordinates_float64"] = True
+    if profile == "arch":
+        # Match the MMFM Arch student evaluation: full midpoint W1 from t=0.
+        result["evaluation"].update(metric_space="raw", samples=0,
+                                    source_split="all", reference_split="all",
+                                    solver="euler_fixed", ode_substeps=100,
+                                    rollout_origin="earliest")
     if record["kind"] == "native":
         if native_provenance is None:
             raise ValueError("Native single-cell configuration requires pinned run provenance")
@@ -413,7 +417,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--source-root", type=Path, default=SOURCE)
-    parser.add_argument("--output-root", type=Path, default=ROOT / "outputs/distill/mfm",
+    parser.add_argument("--output-root", type=Path, default=ROOT / "outputs/distill/phase 1/mfm",
                         help="Parent directory for per-dataset output directories")
     parser.add_argument("--profiles", nargs="+", help="Only include these dataset profiles")
     parser.add_argument("--seeds", nargs="+", type=int, help="Only include these seeds")
@@ -490,11 +494,15 @@ def main():
                 print(f"Hashing authorized single-cell input: {data_path}", flush=True)
                 data_hashes[str(data_path)] = sha(data_path)
             if native_source is None:
-                from flow2pc.distill.native_single_cell import RUNTIME_FILES, audit_reference_source
+                from flow2pc.distill.runner import (
+                    NATIVE_SINGLE_CELL_RUNTIME_FILES,
+                    audit_reference_source,
+                )
 
                 native_reference_audit = audit_reference_source(record.get("training_source_revision"), source)
                 native_source = source_identity(source)
-                native_source["runtime_files"] = {name: sha(ROOT / name) for name in RUNTIME_FILES}
+                native_source["runtime_files"] = {
+                    name: sha(ROOT / name) for name in NATIVE_SINGLE_CELL_RUNTIME_FILES}
             provenance = {"format": "mfm_native_single_cell_v1",
                 "family": record["metadata"]["data_name"], "dim": record["metadata"]["dim"],
                 "seed": record["seed"], "heldout_index": record["heldout_index"],
