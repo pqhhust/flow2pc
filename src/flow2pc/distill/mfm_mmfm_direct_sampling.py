@@ -177,7 +177,15 @@ def _knot_validation_protocol(data, teacher, training, evaluation):
         raise ValueError("Knot training snapshot must retain its 9/1 observed-row split")
 
     teacher_info = teacher.metadata
-    if (teacher_info.get("format") != "mfm_snapshots_v1"
+    is_mmfm = teacher_info.get("method") == "mmfm"
+    if is_mmfm:
+        saved_info = teacher_info.get("dataset_identity", {}).get("source_info", {})
+        if (teacher_info.get("dataset_profile", {}).get("profile") != "knot"
+                or teacher_info.get("dataset_config", {}).get("seed") != 42
+                or saved_info.get("snapshots_sha256") != info.get("identity")
+                or teacher_info.get("dataset_identity", {}).get("times") != data.times.tolist()):
+            raise ValueError("MMFM Knot teacher is not bound to the verified seed-42 snapshot")
+    elif (teacher_info.get("format") != "mfm_snapshots_v1"
             or teacher_info.get("profile") != "knot"
             or teacher_info.get("args", {}).get("seed_current") != 42
             or teacher_info.get("snapshot_identity") != info.get("identity")
@@ -216,7 +224,7 @@ def _knot_validation_protocol(data, teacher, training, evaluation):
     if evaluation.get("metric_space") != "dataset" or space != "raw_feature_coordinates":
         raise ValueError("Knot direct-W1 requires raw xy coordinates from the identity-normalized snapshot")
     return {
-        "version": 1, "selection": "direct_w1", "method": "mfm", "profile": "knot",
+        "version": 1, "selection": "direct_w1", "method": "mmfm" if is_mmfm else "mfm", "profile": "knot",
         "time_indices": list(range(1, 120)), "source_index": 0,
         "model_times": [float(value) for value in times],
         "physical_times": [float(value) for value in info["physical_times"]],
@@ -242,6 +250,29 @@ def _knot_validation_protocol(data, teacher, training, evaluation):
 
 
 def validation_protocol(data, teacher, training, evaluation):
+    if dataset_tag(data) == "cell_tracking":
+        from flow2pc.evaluation.mfm_datasets import FRAMES
+
+        indices = list(FRAMES[1:])
+        if (len(data.times) != 115 or data.heldout_indices
+                or list(data.observed_indices) != list(range(115))
+                or teacher.metadata.get("method") not in ("mmfm", "mfm")
+                and teacher.metadata.get("format") != "mfm_snapshots_v1"
+                or training.get("selection_metric") != "direct_w1"
+                or evaluation.get("metric_space") != "dataset"
+                or any(not len(data.validation_marginals[i]) for i in indices)):
+            raise ValueError("Cell Tracking direct W1 requires 115 observed frames and five validation masks")
+        _, space = _metric_transform(data, evaluation)
+        return {"version": 1, "selection": "direct_w1", "method": "mmfm" if teacher.metadata.get("method") == "mmfm" else "mfm",
+                "profile": "cell_tracking", "time_indices": indices, "metric_space": "dataset",
+                "space": space, "population_split": "validation", "samples": int(training.get("direct_validation_samples", 512)),
+                "seeds": training.get("direct_validation_seeds", VALIDATION_SEEDS),
+                "report_seeds": training.get("direct_report_seeds", REPORT_SEEDS),
+                "batch_size": int(evaluation.get("batch_size", 128)),
+                "reference_sha256": {str(i): tensor_identity(data.validation_marginals[i].flatten(1)) for i in indices},
+                "source_sha256": tensor_identity(data.validation_marginals[0].flatten(1)),
+                "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100},
+                "note": "Mean direct PC W1 on five observed validation masks selects checkpoints; not an independent test"}
     if dataset_tag(data) == "gom":
         return _gom_validation_protocol(data, teacher, training, evaluation)
     if dataset_tag(data) == "beijing" and training.get("selection_metric") == "direct_w2":
@@ -252,11 +283,12 @@ def validation_protocol(data, teacher, training, evaluation):
         teacher.metadata.get("method") == "mfm"
         or teacher.metadata.get("format") == "mfm_snapshots_v1"
     )
-    if dataset_tag(data) == "knot" and is_mfm_snapshot_teacher:
+    if dataset_tag(data) == "knot" and (is_mfm_snapshot_teacher or teacher.metadata.get("method") == "mmfm"):
         return _knot_validation_protocol(data, teacher, training, evaluation)
     heldout = list(data.heldout_indices)
     target = heldout[0] if len(heldout) == 1 else None
-    profile_dimensions = {"arch": 2, "sphere": 3, "multi5": 5, "multi50": 50, "multi100": 100,
+    profile_dimensions = {"arch": 2, "sphere": 3, "cite5": 5, "cite50": 50, "cite100": 100,
+                          "multi5": 5, "multi50": 50, "multi100": 100,
                           "eb_pca5": 5, "eb": 5, "st": 2}
     profile = dataset_tag(data)
     arch = profile == "arch"
@@ -274,7 +306,7 @@ def validation_protocol(data, teacher, training, evaluation):
             or len(data.times) != time_count or training.get("seed", 42) != expected_seed
             or any(not math.isclose(float(t), expected_times[i], abs_tol=1e-7)
                    for i, t in enumerate(data.times))):
-        raise ValueError("Direct-W1 tuning requires supported Arch/Multi/EB or ST seed-42 data and temporal holdout")
+        raise ValueError("Direct-W1 tuning requires supported Arch/CITE/Multi/EB/ST seed-42 data and temporal holdout")
     if synthetic_midpoint:
         info = data.source_info
         if (info.get("format") != "mfm_snapshots_v1" or info.get("profile") != profile
@@ -346,10 +378,10 @@ def validation_protocol(data, teacher, training, evaluation):
                  and teacher.metadata.get("snapshot_identity") == data.source_info.get("identity")):
         method = "mfm"
     elif teacher.metadata.get("native_single_cell_provenance", {}).get("family") == (
-            "eb" if eb else "multi"):
+            "eb" if eb else "cite" if profile.startswith("cite") else "multi"):
         method = "mfm"
     else:
-        raise ValueError("Direct-W1 tuning needs a bound MMFM teacher or reviewed MFM Arch/Multi/EB/ST teacher")
+        raise ValueError("Direct-W1 tuning needs a bound MMFM teacher or reviewed MFM Arch/CITE/Multi/EB/ST teacher")
     if any(not len(data.train_marginals[i]) for i in data.observed_indices):
         raise ValueError("Direct-W1 pilot has an empty observed training marginal")
     if len(data.train_marginals[target]):
@@ -485,8 +517,91 @@ def _sample(student, count, time, batch_size, seed, device):
 
 
 @torch.no_grad()
+def _cell_tracking_validate(student, data, protocol, device, seeds):
+    transform, space = _metric_transform(data, protocol)
+    indices = protocol["time_indices"]
+    if (indices != [24, 49, 74, 99, 114]
+            or tensor_identity(data.validation_marginals[0].flatten(1)) != protocol["source_sha256"]
+            or any(tensor_identity(data.validation_marginals[i].flatten(1)) != protocol["reference_sha256"][str(i)]
+                   for i in indices)):
+        raise ValueError("Cell Tracking validation populations changed")
+    previous = student.training
+    student.eval()
+    try:
+        records = []
+        for seed in seeds:
+            for index in indices:
+                reference = data.validation_marginals[index].flatten(1)
+                target = fixed_subset(reference, protocol["samples"], seed + 10001 + index)
+                predicted = _sample(student, len(target), data.times[index],
+                                    protocol["batch_size"], seed * 1000 + index, device)
+                score = emd(transform(target), transform(predicted))
+                if not math.isfinite(score) or score < 0:
+                    raise FloatingPointError("Invalid Cell Tracking direct W1")
+                records.append({"seed": seed, "index": index, "w1": score,
+                                "sample_count": len(target)})
+        values = [row["w1"] for row in records]
+        return fmean(values), {"mean": fmean(values), "std": pstdev(values),
+                               "replicates": records, "space": space}
+    finally:
+        student.train(previous)
+
+
+@torch.no_grad()
+def _cell_tracking_compare_full(student, teacher, data, protocol, teacher_data_identity, device, evaluation=None):
+    if evaluation and (evaluation.get("phase1_teacher_report") or
+                       evaluation.get("phase1_teacher_pending_reason")):
+        baseline = (_phase1_baseline(evaluation, protocol)
+                    if evaluation.get("phase1_teacher_report") else None)
+        transform, _ = _metric_transform(data, protocol)
+        source_count = len(data.marginals[0])
+        records = []
+        for seed in protocol["report_seeds"]:
+            for index in protocol["time_indices"]:
+                reference = data.marginals[index].flatten(1)
+                predicted = _sample(student, source_count, data.times[index],
+                                    protocol["batch_size"], seed * 1000 + index, device)
+                score = emd(transform(reference), transform(predicted))
+                records.append({"seed": seed, "index": index, "w1": score,
+                                "sample_count": len(predicted), "reference_count": len(reference)})
+        values = [row["w1"] for row in records]
+        return {"schema_version": 1, "student_selection": "direct_w1",
+                "selection_protocol": protocol, "teacher_data_identity": teacher_data_identity,
+                "method": protocol["method"], "space": protocol["space"],
+                "comparison_population_split": "all", "source_count": source_count,
+                "reference_count": {str(i): len(data.marginals[i]) for i in protocol["time_indices"]},
+                "teacher": ({"w1": baseline["w1"], "per_time_w1": baseline["per_time_w1"],
+                             "phase1_report": baseline["phase1_report"],
+                             "phase1_report_sha256": baseline["phase1_report_sha256"]} if baseline else
+                            {"status": "pending_phase1_reevaluation",
+                             "reason": evaluation["phase1_teacher_pending_reason"]}),
+                "student_direct": {"mean_w1": fmean(values), "std_w1": pstdev(values),
+                                   "replicates": records},
+                "student_minus_teacher": fmean(values) - baseline["w1"] if baseline else None,
+                "note": "Full populations; validation-only direct sampling selected the checkpoint"}
+    score, direct = _cell_tracking_validate(student, data, protocol, device, protocol["report_seeds"])
+    transform, _ = _metric_transform(data, protocol)
+    source = data.validation_marginals[0].flatten(1).to(device)
+    times = data.times.to(device=device, dtype=source.dtype)
+    paths = _rollout(teacher.velocity, source, times,
+                     {**protocol["teacher_solver"], "batch_size": protocol["batch_size"]})
+    teacher_scores = [emd(transform(data.validation_marginals[i]), transform(paths[i]))
+                      for i in protocol["time_indices"]]
+    teacher_mean = fmean(teacher_scores)
+    return {"schema_version": 1, "student_selection": "direct_w1",
+            "selection_protocol": protocol, "teacher_data_identity": teacher_data_identity,
+            "method": protocol["method"], "space": protocol["space"],
+            "teacher": {"w1": teacher_mean, "per_time_w1": dict(zip(protocol["time_indices"], teacher_scores))},
+            "student_direct": {"mean_w1": score, "std_w1": direct["std"],
+                               "replicates": direct["replicates"]},
+            "student_minus_teacher": score - teacher_mean, "note": protocol["note"]}
+
+
+@torch.no_grad()
 def validate_direct(student, data, protocol, device):
     """Only PC samples and references; no teacher call and no ODE dependency."""
+    if protocol.get("profile") == "cell_tracking":
+        return _cell_tracking_validate(student, data, protocol, device, protocol["seeds"])
     if dataset_tag(data) == "gom":
         return _gom_validate_direct(student, data, protocol, device)
     if dataset_tag(data) == "beijing" and protocol.get("selection") == "direct_w2":
@@ -567,7 +682,29 @@ def _validate_knot_direct(student, data, protocol, device):
         student.train(previous)
 
 
+def _phase1_baseline(evaluation, protocol):
+    path = evaluation.get("phase1_teacher_report")
+    if not path:
+        return None
+    if sha256(path) != evaluation["phase1_teacher_report_sha256"]:
+        raise ValueError("Phase-1 teacher report changed since Phase-2 preparation")
+    report = json.loads(Path(path).read_text())
+    metric = "w2" if protocol["selection"] == "direct_w2" else "w1"
+    key = "teacher_ode_w2" if metric == "w2" else "teacher_ode_emd"
+    scores = {str(i): report["by_time"][str(i)][key] for i in protocol["time_indices"]}
+    if any(not math.isfinite(value) or value < 0 for value in scores.values()):
+        raise ValueError("Phase-1 teacher report has invalid scores")
+    return {metric: fmean(scores.values()), f"per_time_{metric}": scores,
+            "phase1_report": str(Path(path).resolve()),
+            "phase1_report_sha256": evaluation["phase1_teacher_report_sha256"]}
+
+
 def _baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
+    if evaluation.get("phase1_teacher_pending_reason"):
+        return None
+    phase1 = _phase1_baseline(evaluation, protocol)
+    if phase1 is not None:
+        return phase1
     source, reference = _inputs(data, protocol)
     transform, _ = _metric_transform(data, protocol)
     directory = Path(directory)
@@ -614,6 +751,30 @@ def _baseline(teacher, data, protocol, teacher_data_identity, evaluation, direct
 @torch.no_grad()
 def compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output):
     """Serialize full OT globally; cache teacher, score all references and PC points."""
+    if protocol.get("profile") == "knot" and protocol.get("method") == "mmfm":
+        transform, space = _metric_transform(data, protocol)
+        rows = []
+        for seed in protocol["report_seeds"]:
+            per_time = {}
+            for index in protocol["time_indices"]:
+                reference = data.marginals[index].flatten(1)
+                predicted = _sample(student, len(reference), data.times[index],
+                                    protocol["batch_size"], seed * 1000 + index, device)
+                per_time[str(index)] = emd(transform(reference), transform(predicted))
+            rows.append({"seed": seed, "w1": fmean(per_time.values()), "per_time_w1": per_time})
+        scores = [row["w1"] for row in rows]
+        return {"schema_version": 1, "student_selection": "direct_w1",
+                "selection_protocol": protocol, "teacher_data_identity": teacher_data_identity,
+                "method": "mmfm", "space": space, "comparison_population_split": "all",
+                "teacher": {"status": "pending_phase1_reevaluation",
+                            "reason": evaluation["phase1_teacher_pending_reason"]},
+                "student_direct": {"mean_w1": fmean(scores), "std_w1": pstdev(scores),
+                                   "replicates": rows},
+                "student_minus_teacher": None,
+                "note": "Full observed Knot populations; independent bank selects the checkpoint"}
+    if protocol.get("profile") == "cell_tracking":
+        return _cell_tracking_compare_full(student, teacher, data, protocol, teacher_data_identity,
+                                           device, evaluation)
     if dataset_tag(data) == "gom":
         return _gom_compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output)
     if dataset_tag(data) == "beijing" and protocol.get("selection") == "direct_w2":
@@ -640,7 +801,7 @@ def compare_full(student, teacher, data, protocol, teacher_data_identity, evalua
                     raise FloatingPointError("Invalid full direct PC W1")
                 records.append({"seed": seed, "w1": value, "sample_count": len(predicted),
                                 "reference_count": len(reference), "points_sha256": tensor_identity(predicted),
-                                "student_minus_teacher": value - baseline["w1"]})
+                                "student_minus_teacher": value - baseline["w1"] if baseline else None})
                 with atomic_path(Path(output) / f"direct_samples_seed-{seed}.pt") as temporary:
                     torch.save(predicted, temporary)
             values = [r["w1"] for r in records]
@@ -650,10 +811,14 @@ def compare_full(student, teacher, data, protocol, teacher_data_identity, evalua
                 "teacher_data_identity": teacher_data_identity,
                 "source_count": len(source), "reference_count": len(reference),
                 "reference_sha256": protocol["reference_sha256"],
-                "teacher": {"w1": baseline["w1"], "sample_count": len(source),
-                            "points_sha256": baseline["points_sha256"], "solver": protocol["teacher_solver"]},
+                "teacher": ({"w1": baseline["w1"], "sample_count": len(source),
+                             "points_sha256": baseline.get("points_sha256"), "solver": protocol["teacher_solver"],
+                             **({k: baseline[k] for k in ("phase1_report", "phase1_report_sha256")}
+                                if "phase1_report" in baseline else {})} if baseline else
+                            {"status": "pending_phase1_reevaluation",
+                             "reason": evaluation["phase1_teacher_pending_reason"]}),
                 "student_direct": {"mean_w1": fmean(values), "std_w1": pstdev(values), "replicates": records},
-                "student_minus_teacher": fmean(values) - baseline["w1"],
+                "student_minus_teacher": fmean(values) - baseline["w1"] if baseline else None,
                 "note": protocol["note"],
                 "comparison": "full populations; student direct vs its own teacher ODE; no truncation",
                 "preprocessing": data.normalization,
@@ -681,7 +846,9 @@ def _gom_validation_protocol(data, teacher, training, evaluation):
         method, metric, source_indices, policy = "mmfm", "w2", {i: 0 for i in GOM_HOLDOUTS}, "full"
     elif (teacher.metadata.get("format") == "mfm_snapshots_v1"
           and teacher.metadata.get("snapshot_identity") == data.source_info.get("identity")):
-        method, metric, source_indices, policy = "mfm", "w2", {i: i - 1 for i in GOM_HOLDOUTS}, "full"
+        source_indices = ({i: 0 for i in GOM_HOLDOUTS} if evaluation.get("phase2_source_from_initial")
+                          else {i: i - 1 for i in GOM_HOLDOUTS})
+        method, metric, policy = "mfm", "w2", "full"
     else:
         raise ValueError("GoM direct tuning needs a checkpoint-bound MFM or MMFM teacher")
     if ((metric == "w2") != (training.get("selection_metric") == "direct_w2")
@@ -743,6 +910,9 @@ def _gom_validate_direct(student, data, protocol, device):
 
 
 def _gom_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
+    phase1 = _phase1_baseline(evaluation, protocol)
+    if phase1 is not None:
+        return phase1
     values = _gom_inputs(data, protocol)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -759,7 +929,7 @@ def _gom_teacher_baseline(teacher, data, protocol, teacher_data_identity, evalua
         metric, order = "w2", 2
         scores, point_hashes = {}, {}
         with evaluation_seed(2026, device):
-            if protocol["method"] == "mmfm":
+            if all(protocol["source_indices"][str(i)] == 0 for i in GOM_HOLDOUTS):
                 source = values[0]
                 times = data.times.to(device=device, dtype=source.dtype)
                 paths = _rollout(teacher.velocity, source.to(device), times, settings)
@@ -811,7 +981,9 @@ def _gom_compare_full(student, teacher, data, protocol, teacher_data_identity, e
                     "space": space, "time_indices": GOM_HOLDOUTS,
                     "teacher_data_identity": teacher_data_identity,
                     "teacher": {metric: baseline[metric], f"per_time_{metric}": baseline[f"per_time_{metric}"],
-                                "solver": protocol["teacher_solver"]},
+                                "solver": protocol["teacher_solver"],
+                                **({k: baseline[k] for k in ("phase1_report", "phase1_report_sha256")}
+                                   if "phase1_report" in baseline else {})},
                     "student_direct": {f"mean_{metric}": fmean(scores), f"std_{metric}": pstdev(scores),
                                        "replicates": rows},
                     "student_minus_teacher": fmean(scores) - baseline[metric],
@@ -834,8 +1006,9 @@ def _beijing_validation_protocol(data, teacher, training, evaluation):
             or evaluation.get("metric_space") != "dataset"
             or evaluation.get("raw_coordinates_float64") is not True
             or evaluation.get("transport_w2_population_policy") != "truncate"
-            or evaluation.get("solver") != "dopri5"
-            or evaluation.get("tolerance") != 1e-5):
+            or (evaluation.get("solver") != ("euler_fixed" if evaluation.get("phase2_match_phase1_solver") else "dopri5"))
+            or (evaluation.get("solver") == "dopri5" and evaluation.get("tolerance") != 1e-5)
+            or (evaluation.get("solver") == "euler_fixed" and evaluation.get("ode_substeps") != 100)):
         raise ValueError("Beijing direct W2 requires the saved 1D seed-42/four-holdout raw-coordinate protocol")
     if teacher.metadata.get("method") == "mmfm":
         method = "mmfm"
@@ -870,8 +1043,10 @@ def _beijing_validation_protocol(data, teacher, training, evaluation):
             "reference_sha256": {str(i): tensor_identity(data.marginals[i].flatten(1)) for i in BEIJING_HOLDOUTS},
             "source_count": len(source),
             "reference_count": {str(i): len(data.marginals[i]) for i in BEIJING_HOLDOUTS},
-            "teacher_solver": {"solver": "dopri5", "tolerance": 1e-5,
-                               "max_nfe": evaluation.get("max_nfe", 50000)},
+            "teacher_solver": ({"solver": "euler_fixed", "ode_substeps": 100,
+                                "max_nfe": evaluation.get("max_nfe", 50000)} if evaluation.get("phase2_match_phase1_solver") else
+                               {"solver": "dopri5", "tolerance": 1e-5,
+                                "max_nfe": evaluation.get("max_nfe", 50000)}),
             "note": "Four holdouts select checkpoints and trials; tuning, not an independent test"}
 
 
@@ -911,6 +1086,9 @@ def _beijing_validate_direct(student, data, protocol, device):
 
 
 def _beijing_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
+    phase1 = _phase1_baseline(evaluation, protocol)
+    if phase1 is not None:
+        return phase1
     source, references = _beijing_inputs(data, protocol)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -967,7 +1145,9 @@ def _beijing_compare_full(student, teacher, data, protocol, teacher_data_identit
                     "method": protocol["method"], "space": space, "time_indices": BEIJING_HOLDOUTS,
                     "teacher_data_identity": teacher_data_identity,
                     "teacher": {"w2": baseline["w2"], "per_time_w2": baseline["per_time_w2"],
-                                "solver": protocol["teacher_solver"]},
+                                "solver": protocol["teacher_solver"],
+                                **({k: baseline[k] for k in ("phase1_report", "phase1_report_sha256")}
+                                   if "phase1_report" in baseline else {})},
                     "student_direct": {"mean_w2": fmean(scores), "std_w2": pstdev(scores), "replicates": rows},
                     "student_minus_teacher": fmean(scores) - baseline["w2"],
                     "comparison": "four full Beijing holdouts, benchmark first-min-row W2 policy",

@@ -88,10 +88,10 @@ def main():
     out = Path(args.output_dir)
     if out.exists():
         raise FileExistsError(f'Choose a new output directory: {out}')
-    from flow2pc.distill.runner import _identity, load_resources
+    from flow2pc.distill.runner import _identity, load_resources, verify_student_identity
     from flow2pc.distill.student import build_student_from_config
     from flow2pc.utils.experiment import ExperimentConfig
-    from flow2pc.utils.mfm_config import checkpoint_training_config, validate_config
+    from flow2pc.utils.mfm_mmfm_config import checkpoint_training_config, validate_config
     from flow2pc.utils.checkpoint import sha256
     path = Path(args.student_checkpoint)
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
@@ -135,8 +135,7 @@ def main():
         config = ExperimentConfig(**checkpoint_training_config(checkpoint))
         validate_config(config)
         teacher, data = load_resources(config, torch.device(args.device))
-        if checkpoint['identity'] != _identity(teacher, data):
-            raise ValueError('Teacher/data identity differs from student checkpoint')
+        verify_student_identity(checkpoint.get('identity'), _identity(teacher, data), label='Student checkpoint')
         student = build_student_from_config(checkpoint['model_config']).to(args.device)
         method = config.teacher['name']
         teacher_path = config.teacher['checkpoint_path']

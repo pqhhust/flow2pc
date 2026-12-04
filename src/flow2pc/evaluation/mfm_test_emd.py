@@ -1,4 +1,4 @@
-"""Held-out snapshot Wasserstein metrics using the selected teacher pair."""
+"""Held-out snapshot Wasserstein metrics using the selected MFM teacher pair."""
 
 import json
 from pathlib import Path
@@ -179,7 +179,7 @@ def _cell_tracking_plot(teacher, data, *, times, steps, batch_size, run_dir, dev
 def _transport_plots(profile, teacher, data, *, times, steps, batch_size, run_dir, device):
     """Plot MFM transport from the earliest population."""
     if profile == "gom":
-        from flow2pc.evaluation.gom_trajectories import plot_gom_trajectories
+        from flow2pc.evaluation.mfm_datasets import plot_gom_trajectories
 
         plot_gom_trajectories(teacher, data, times, run_dir, device, steps)
         return ["gom_ground_truth_simulated_trajectories.png"]
@@ -228,14 +228,14 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
     run_dir = Path(run_dir).expanduser().resolve()
     pair = json.loads((run_dir / "teacher_pair.json").read_text())
     if pair["binding"]["profile"] == "beijing":
-        from flow2pc.evaluation.mfm_beijing import evaluate_run as evaluate_beijing
+        from flow2pc.evaluation.mfm_datasets import evaluate_beijing_run
 
-        return evaluate_beijing(run_dir, device=device, force=force)
+        return evaluate_beijing_run(run_dir, device=device, force=force)
     if pair["binding"]["profile"] == "cell_tracking":
-        from flow2pc.evaluation.mfm_cell_tracking import evaluate_run as evaluate_tracking
+        from flow2pc.evaluation.mfm_datasets import evaluate_cell_tracking_run
 
-        return evaluate_tracking(run_dir, device=device, batch_size=batch_size,
-                                 steps=steps, force=force, render_plots=render_plots)
+        return evaluate_cell_tracking_run(run_dir, device=device, batch_size=batch_size,
+                                          steps=steps, force=force, render_plots=render_plots)
     destination = run_dir / "eval" / "test_emd.json"
     if destination.exists() and not force:
         cached = json.loads(destination.read_text())
@@ -373,49 +373,3 @@ def evaluate_run(run_dir, *, device="cpu", batch_size=512, steps=100, force=Fals
             "status": "stale", "reason": "Local EMD was recomputed; publish to W&B again",
         })
     return report
-
-
-def publish_wandb(run_dir, report):
-    """Append local diagnostics to the W&B run created by snapshot training."""
-    run_dir = Path(run_dir).expanduser().resolve()
-    config = yaml.safe_load((run_dir / "resolved_config.yaml").read_text())
-    tracking = config.get("wandb", {})
-    mode = tracking.get("mode", "disabled")
-    if mode == "disabled":
-        return
-    sessions = [p for p in (run_dir / "wandb").glob("run-*") if p.is_dir()]
-    if len(sessions) != 1:
-        raise ValueError("Expected exactly one W&B session for this MFM teacher")
-    run_id = sessions[0].name.rsplit("-", 1)[-1]
-    import wandb
-
-    run = wandb.init(
-        project=tracking.get("project", "flow2pc"), group=tracking.get("group"),
-        id=run_id, resume="allow", mode=mode, dir=str(run_dir),
-    )
-    try:
-        metrics = {"test_EMD": report["test_EMD"],
-                   "test_EMD_raw": report["test_EMD_raw"]}
-        if report.get("format") == "mfm_cell_tracking_full_mask_v1":
-            metrics["cell_tracking/full_mask_mean_w1"] = report["mean_w1"]
-            for row in report["per_frame"]:
-                metrics[f"cell_tracking/full_mask_w1_frame_{row['index']}"] = row["w1"]
-        if report["mean_distance_from_sphere"] is not None:
-            metrics["mean_distance_from_sphere"] = report["mean_distance_from_sphere"]
-        for index, entry in report["holdouts"].items():
-            metrics[f"test_EMD/holdout_{index}"] = entry["test_EMD"]
-        for number, filename in enumerate(report.get("images", []), start=1):
-            key = ("arch_interpolant" if filename == "arch_trajs.png" else
-                   "lidar_interpolant" if filename == "lidar_interpolant.png" else
-                   "knot_trajectory" if filename == "knot_trajectory.png" else
-                   "gom_trajectories" if filename == "gom_ground_truth_simulated_trajectories.png" else
-                   "teacher_marginals" if filename == "teacher_ode_marginals.png" else
-                   "teacher_quantiles" if filename == "teacher_quantiles.png" else
-                   "teacher_centroids" if filename == "teacher_centroids_six_frames.png" else
-                   "teacher_overlay" if filename in ("teacher_overlay.png", "teacher_overlay_six_frames.png") else
-                   f"sphere_interpolant_view_{number}")
-            metrics[key] = wandb.Image(str(run_dir / filename))
-        run.log({key: value for key, value in metrics.items() if value is not None})
-    finally:
-        run.finish()
-    atomic_json(run_dir / "eval/wandb_status.json", {"status": "complete", "run_id": run_id})

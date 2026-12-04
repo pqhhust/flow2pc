@@ -14,4 +14,5 @@ MFM_ROOT = Path(os.environ.get("FLOW2PC_MFM_ROOT", (
     else MFM_PRETRAIN_ROOT
 )))
 
-MMFM_ROOT = Path(os.environ.get("FLOW2PC_MMFM_ROOT", PRETRAIN_ROOT / "MMFM"))
+MMFM_LOCAL_ROOT = Path(__file__).resolve().parents[1] / "pretrain/models/mmfm/_source"
+MMFM_ROOT = Path(os.environ.get("FLOW2PC_MMFM_ROOT", MMFM_LOCAL_ROOT))

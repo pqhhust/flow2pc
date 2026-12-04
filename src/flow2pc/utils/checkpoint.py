@@ -3,8 +3,10 @@
 import hashlib
 import json
 import math
+import os
 import shutil
 import tempfile
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,6 +27,36 @@ def identity(value):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, allow_nan=False).encode()
     ).hexdigest()
+
+
+def strict_source_provenance(strict=None):
+    """Return True only when strict Python source-file SHA-256 blocking is requested."""
+    if strict is not None:
+        return bool(strict)
+    return os.environ.get("FLOW2PC_STRICT_PROVENANCE", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def verify_source_provenance(expected, actual, label, *, strict=None):
+    """Audit recorded Python source hashes against current files.
+
+    Data, split, preprocessing, config, and checkpoint-weight hashes remain
+    strict everywhere. Python source-file drift emits a warning and returns an
+    audit record by default; set FLOW2PC_STRICT_PROVENANCE=1 (or pass
+    --strict-provenance / strict=True) to fail fast instead.
+    """
+    if expected == actual:
+        return {"status": "matched", "label": label}
+    if strict_source_provenance(strict):
+        raise ValueError(f"{label} differs from checkpoint provenance")
+    warnings.warn(
+        f"{label} differs from checkpoint provenance; continuing because "
+        "FLOW2PC_STRICT_PROVENANCE is not enabled (data and weight checks remain strict).",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return {"status": "drifted", "label": label, "expected": expected, "actual": actual}
 
 
 @contextmanager
