@@ -1,0 +1,45 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_1
+dataset: lidar
+teacher:
+  name: alicfm
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/lidar/checkpoints/last.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/student-sweep-100/alicfm/lidar/lidar-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-53e2fa4aecc4
+  pinned_checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/lidar/lidar-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-53e2fa4aecc4/checkpoints/best.pt
+  pinned_checkpoint_sha256: 7c91ec6950cd083111679d56f65afff287b7db1eaaaf3db598c329c93daa190a
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 1024
+  tune_samples: 256
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: val
+  hdr_representation: full
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 10000
+logging:
+  project: flow2pc
+  mode: online
+  name: lidar-alicfm-e3_1-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_1/alicfm/lidar

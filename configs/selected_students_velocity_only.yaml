@@ -1,0 +1,470 @@
+# Frozen velocity-only E3 input catalog; not a training-stage config.
+schema_version: 1
+snapshot: velocity_only_e3_v1
+purpose: Exact MSE-selected phase-one students for frozen E3.1/E3.2 evaluation; not
+  a main.py stage config
+created_utc: '2026-12-04T13:48:11.144242+00:00'
+selection_policy:
+  across_runs: reuse the selected pure-velocity phase-one initializers; no direct-distance
+    ranking
+  within_run: validation velocity selection score; tracking retains its saved normalized
+    worst-time criterion
+  no_density_training: true
+  retrospective: true
+experiment_exclusions:
+  e3_2:
+    beijing: 1D checkpoints; no nonempty observed/hidden split
+    knot: user requested omission; native reserved rows below minimum count
+runtime:
+  physical_gpu: 7
+  max_parallel: 8
+  gpu_memory_budget_gb: 16
+students:
+  alicfm:
+    arch:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/arch/arch-alicfm-hclt-h128-f64-lr0.003-b64-n20000-s0-e03f729432a4/checkpoints/best.pt
+      checkpoint_sha256: 0706f7e320e47da76a5d70032be898039ed8ba7223aa525ea15d6c8d09075a90
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/arch/checkpoints/last.pt
+      teacher_sha256: f514e8d3c8e02c5cec0e787c19ba8b3406084953aa535751342bc663cf8f7d69
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/arch/arch-alicfm-hclt-h128-f64-lr0.003-b64-n20000-s0-e03f729432a4/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 2.01970749458269e-05
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_arch_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_arch_hclt.yaml
+    beijing:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/beijing/beijing-alicfm-hclt-h192-f128-lr0.002-b64-n20000-s0-48260a060935/checkpoints/best.pt
+      checkpoint_sha256: 15f47a867680e31d122a980e0f19b2183e2a9fafff72cd532d6ace1dc659f281
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/beijing/checkpoints/last.pt
+      teacher_sha256: 2a3c31a527b865c7e7ba0c81165f9bb2919fb37a5c9870b9e2fe9501a2588316
+      dimension: 1
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/beijing/beijing-alicfm-hclt-h192-f128-lr0.002-b64-n20000-s0-48260a060935/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0003370199996197698
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_beijing_hclt.yaml
+    cell_tracking:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/cell_tracking/cell_tracking-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: 0248bd03a12c4fe1c698e1bf7a41d13b59d6c1ec807eac3b686afe5737ceb0fd
+      checkpoint_step: 48000
+      teacher_checkpoint: /data/pqhung_group/lthung/ali-cfm/changed_files/ali_cfm_model.pth
+      teacher_sha256: d2c071a2b2fea1931c5c515d4dbc35e8f436043f58322fa0c8083b3503049129
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/cell_tracking/cell_tracking-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.00017765002469166119
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_cell_tracking_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_cell_tracking_hclt.yaml
+    cite100:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/cite100/cite100-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: 6d895271266866245ff975c13b066650fdade233d79611ff8d9393215a77d65e
+      checkpoint_step: 50000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/cite100/checkpoints/last.pt
+      teacher_sha256: 34dbd877499d2b1af1edb3bc26f9ad27fad3444354e9e3d3521af74336368dea
+      dimension: 100
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/cite100/cite100-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0013141781091690063
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_cite100_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_cite100_hclt.yaml
+    cite50:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/cite50/cite50-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: d6b324bd7f1230b61c943f1dbad336aceb36ffa1793a1819f0e27514172e1d43
+      checkpoint_step: 50000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/cite50/checkpoints/last.pt
+      teacher_sha256: e7b511bd61229265397c4e264d1ad96a16f877d067665bdc51e35af8b7151e23
+      dimension: 50
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/cite50/cite50-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0010534987226128577
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_cite50_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_cite50_hclt.yaml
+    cite5:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/cite5/cite5-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: c497152105b96377402b73fb34161434c66cbe505c9b91f48520af6c1087386f
+      checkpoint_step: 50000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/cite5/checkpoints/last.pt
+      teacher_sha256: b7b21ab952ad8a346126d87822193f9c63aa70db1c4ae690e8bc2a4cc9eb48a7
+      dimension: 5
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/cite5/cite5-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.00013652663910761474
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_cite5_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_cite5_hclt.yaml
+    eb:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/eb/eb-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-d7f1522b1981/checkpoints/best.pt
+      checkpoint_sha256: d72b79bfc18027ccca87f6187578a69e3d5069545bafb5e67acb1ec2c8657634
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/eb/checkpoints/last.pt
+      teacher_sha256: e6f7db821ce18bd280f0c3eae996ed4da60fbcf50079502d44850436944a1723
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/eb/eb-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-d7f1522b1981/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 3.362237976034521e-05
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_eb_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_eb_hclt.yaml
+    gom:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/gom/gom-alicfm-hclt-h96-f128-lr0.003-b64-n20000-s0-34b28078c93c/checkpoints/best.pt
+      checkpoint_sha256: b2eeccbdf73a9a1d0e71d649e3a3ea9fc0046d9b47823b4148e4f7685d349d20
+      checkpoint_step: 12000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/gom/checkpoints/last.pt
+      teacher_sha256: 7c628abc929f059623189a92b75d66a21a27ec68b4456175cf05e6b0a2a681f3
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/gom/gom-alicfm-hclt-h96-f128-lr0.003-b64-n20000-s0-34b28078c93c/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.015850201551173185
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_gom_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_gom_hclt.yaml
+    knot:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/knot/knot-alicfm-hclt-h128-f128-lr0.003-b64-n20000-s0-4207d29b6d6a/checkpoints/best.pt
+      checkpoint_sha256: 8a7f4490dba370aa865d2f9d21fa5790c8978152a49d7db09a0ab2af223387d6
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/knot/checkpoints/last.pt
+      teacher_sha256: 48d99741a10aec0c93a05b94840cf8a5f606ec08988438111392b74e97d631d3
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/knot/knot-alicfm-hclt-h128-f128-lr0.003-b64-n20000-s0-4207d29b6d6a/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0022287002648226917
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_knot_hclt.yaml
+    lidar:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/lidar/lidar-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-53e2fa4aecc4/checkpoints/best.pt
+      checkpoint_sha256: 7c91ec6950cd083111679d56f65afff287b7db1eaaaf3db598c329c93daa190a
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/lidar/checkpoints/last.pt
+      teacher_sha256: c4fac71f4050f03cea647c19a0b00591dd7c950a86f52f20bb866f0568234266
+      dimension: 3
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/lidar/lidar-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-53e2fa4aecc4/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.007298386190086603
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_lidar_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_lidar_hclt.yaml
+    multi100:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/multi100/multi100-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: c1e57cda6b7105a96cde13f897bbf20e335f55f443bba38538c9ae58351a91bf
+      checkpoint_step: 49000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/multi100/checkpoints/last.pt
+      teacher_sha256: af90242cb851d5cbfea466640a271297b55ee8d0403b15811ed1afde8c5a8c46
+      dimension: 100
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/multi100/multi100-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0011350678838789464
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_multi100_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_multi100_hclt.yaml
+    multi50:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/multi50/multi50-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: d4ae6a6a2e5e6ba59cea32597c0374f54c02a2e1699317524b64699158880a77
+      checkpoint_step: 50000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/multi50/checkpoints/last.pt
+      teacher_sha256: 5ee326d4fd7c4d9405e339853d20e3801e52ccc3164118bdbdbdfd298b9c35a9
+      dimension: 50
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/multi50/multi50-alicfm-hclt-h256-f32-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0006997361406683921
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_multi50_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_multi50_hclt.yaml
+    multi5:
+      checkpoint: /data/lthung/flow2pc/distill/alicfm/selected-students/multi5/multi5-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/checkpoints/best.pt
+      checkpoint_sha256: 657a5ee7119dd1c8c246cd4070508a428e08c9d035d2c39b79a57a28b5863936
+      checkpoint_step: 50000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/multi5/checkpoints/last.pt
+      teacher_sha256: a9a51c869c61905f75dd9fe2fe1ff0dab9187f805eea15516c14a4eb0c385954
+      dimension: 5
+      source_resolved_config: /data/lthung/flow2pc/distill/alicfm/selected-students/multi5/multi5-alicfm-hclt-h256-f64-lr0.001-b64-n50000-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 8.64562505739741e-05
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_multi5_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_multi5_hclt.yaml
+    sphere:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/sphere/sphere-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-95f6607ce9fd/checkpoints/best.pt
+      checkpoint_sha256: 8c044701158a956bc385f788f1ec815f6a91ea6fe05887a3480f5b182023a1f3
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/sphere/checkpoints/last.pt
+      teacher_sha256: 374e154b0c732a232e4be21b54e0c602c1acfe280fcea01dae1ffcf56c40d443
+      dimension: 3
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/sphere/sphere-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-95f6607ce9fd/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.00034434464275060844
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_sphere_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_sphere_hclt.yaml
+    st:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/st/st-alicfm-hclt-h256-f32-lr0.003-b64-n20000-s0-949b68cb7486/checkpoints/best.pt
+      checkpoint_sha256: 53381af61b3231ff0cf873cb4094d0d58156fa596968640a6831de6791d3532c
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/st/checkpoints/last.pt
+      teacher_sha256: 04456a6e00e9b41c859dc73231a01158036e65f2305af59a77e28a59eee02495
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/st/st-alicfm-hclt-h256-f32-lr0.003-b64-n20000-s0-949b68cb7486/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 3.240987734898226e-05
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/alicfm/velocity_only/alicfm_st_hclt.yaml
+        e3_2: experiments/e3_2/alicfm/velocity_only/alicfm_st_hclt.yaml
+  otpfm:
+    arch:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/arch/arch-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-131df7b5af6e/checkpoints/best.pt
+      checkpoint_sha256: 36cc0a61529b5d4e00ed177af229a56baf7f4d4183286c0a54c28e8c62b685c6
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/arch/checkpoints/last.pt
+      teacher_sha256: 6bd8e7df6169078de74c8530c735674827bc8847f30d9439100c405d1657423f
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/arch/arch-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-131df7b5af6e/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 1.8173076796301757e-05
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_arch_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_arch_hclt.yaml
+    beijing:
+      checkpoint: /data/lthung/flow2pc/distill/otpfm/beijing_w2/hclt-teacher-s0/checkpoints/best.pt
+      checkpoint_sha256: 8eccc44d5387fa86077e48b2d5e3f9cc6c1917d36229625aaba18202e376cc09
+      checkpoint_step: 19000
+      teacher_checkpoint: /data/lthung/flow2pc/otp-fm/migration-check-offline-v2/migrated/beijing/W2/seed42/checkpoints/best.pt
+      teacher_sha256: 08a6df047d663f007bd152c07e073972a0ec3739ab2eeaf529db1d418a2cf950
+      dimension: 1
+      source_resolved_config: /data/lthung/flow2pc/distill/otpfm/beijing_w2/hclt-teacher-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0014946216329008166
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_beijing_hclt.yaml
+    cell_tracking:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/cell_tracking/cell_tracking-otpfm-hclt-h64-f32-lr0.0003-b64-n50000-s0-86abc5728555/checkpoints/best.pt
+      checkpoint_sha256: 7ea84a7bc97cf897da52a824f2a3cf278518f60dfe48d05f634a364bd5ed1334
+      checkpoint_step: 44000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/cell_tracking/checkpoints/last.pt
+      teacher_sha256: ecfc95aa25fa3bf74d432e22f0debd61cc4723b3c22df41614114d36c575756f
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/cell_tracking/cell_tracking-otpfm-hclt-h64-f32-lr0.0003-b64-n50000-s0-86abc5728555/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.015430736582689432
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_cell_tracking_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_cell_tracking_hclt.yaml
+    cite100:
+      checkpoint: /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite100/cite100d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-3bfa363d2dea/checkpoints/best.pt
+      checkpoint_sha256: 6f34e50067a3e18faeeac820ec9e8a97f7130a274ba55e0d47d16a6e20d5688e
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/otp-fm/ali-data-sweep-100/cite100/cite100-c003-h512-l6-lr0.001-b256-w1000-tau0.25-gaussian-imf-s42-5970a822a7c5/checkpoints/last.pt
+      teacher_sha256: 152f3ac474e66b5c8d78e3ffc5198bdbda1fc5423cfb6735d3527530f8aaf708
+      dimension: 100
+      source_resolved_config: /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite100/cite100d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-3bfa363d2dea/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.015297441184520722
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_cite100_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_cite100_hclt.yaml
+    cite50:
+      checkpoint: /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite50/cite50d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-80b158b91df1/checkpoints/best.pt
+      checkpoint_sha256: d212837393bff56d45fddabdde3683703c45738bf0a13901c35628555481bf06
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/otp-fm/ali-data-sweep-100/cite50/cite50-c027-h256-l6-lr0.003-b64-w100-tau1-gaussian-imf-s42-8725c92663dd/checkpoints/last.pt
+      teacher_sha256: 24a7e34f7621ef44dd9d524ab2ebfaed77e09edd11481cd4306ea31ea25ae580
+      dimension: 50
+      source_resolved_config: /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite50/cite50d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-80b158b91df1/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.008056361228227615
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_cite50_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_cite50_hclt.yaml
+    cite5:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/cite5/cite5-otpfm-hclt-h256-f64-lr0.003-b64-n20000-s0-66d6f9a65faf/checkpoints/best.pt
+      checkpoint_sha256: db6c7fcb81f13cb6c5c535271927bc7e3773f88cb1b94de50799494084da8e48
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/cite5/checkpoints/last.pt
+      teacher_sha256: c3188a5e2b3206a407ceb21677aa53d560d2fb625c5673ac46bf8b2088e6a225
+      dimension: 5
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/cite5/cite5-otpfm-hclt-h256-f64-lr0.003-b64-n20000-s0-66d6f9a65faf/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0007005531573668122
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_cite5_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_cite5_hclt.yaml
+    eb:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/eb/eb-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-713e83863d81/checkpoints/best.pt
+      checkpoint_sha256: cd1d04780fd114864950f040d40966c95287f7927ea47de17f1005ad8d28b583
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/eb/checkpoints/last.pt
+      teacher_sha256: 929347d1014d03d70da108661eb335c6441c75a3e4f97bd0c0f0abba5543040d
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/eb/eb-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-713e83863d81/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.00116137316217646
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_eb_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_eb_hclt.yaml
+    gom:
+      checkpoint: /data/lthung/flow2pc/distill/otpfm/gom_w2/hclt-teacher-s0/checkpoints/best.pt
+      checkpoint_sha256: d9beedf592919893671b3ec129967b027dea958dad8f6b431bf433cd3b865e71
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/otp-fm/migration-check-offline-v2/migrated/gom/W2/seed42/checkpoints/best.pt
+      teacher_sha256: be5fca32a9e59ac9a7d826763d71b7cde5dd7873f7d07bfc5462161fd3160b63
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/otpfm/gom_w2/hclt-teacher-s0/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.14360923031428913
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_gom_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_gom_hclt.yaml
+    knot:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/knot/knot-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-22e3106a0818/checkpoints/best.pt
+      checkpoint_sha256: f2225b0b3045258df94e6c07e5e30a1982fd8cafceae61112025971b93c27947
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/knot/checkpoints/last.pt
+      teacher_sha256: ce5f16d2262752b63420b750565191f872ffc0685b35055e22fbbf646c5e308b
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/knot/knot-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-22e3106a0818/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0009936705901054665
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_knot_hclt.yaml
+    lidar:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/lidar/lidar-otpfm-hclt-h256-f32-lr0.003-b64-n20000-s0-b9590d069b49/checkpoints/best.pt
+      checkpoint_sha256: 401b9eec77a38c5b1292f88619ec8245f225de0c3c58c8658e097a5e4a648a4e
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/lidar/checkpoints/last.pt
+      teacher_sha256: 016badfc0cd847936448d0abb6fac2ae3b86ac17befa712525a61493e33a0e0a
+      dimension: 3
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/lidar/lidar-otpfm-hclt-h256-f32-lr0.003-b64-n20000-s0-b9590d069b49/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0067203726309041185
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_lidar_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_lidar_hclt.yaml
+    multi100:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi100/multi100-otpfm-hclt-h96-f32-lr0.003-b64-n20000-s0-79cc11806d7e/checkpoints/best.pt
+      checkpoint_sha256: a3edb5414083a8cfec3871f8a9868d26b82bd87a8ed29dd97f8067fd21334e49
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/multi100/checkpoints/last.pt
+      teacher_sha256: b3b49e934904ce96d3fd53f3848af82fd7888947bfc860b3c8d5c042a801f032
+      dimension: 100
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi100/multi100-otpfm-hclt-h96-f32-lr0.003-b64-n20000-s0-79cc11806d7e/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.002664027437567711
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_multi100_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_multi100_hclt.yaml
+    multi50:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi50/multi50-otpfm-hclt-h192-f32-lr0.003-b64-n20000-s0-c7d7555d5fe5/checkpoints/best.pt
+      checkpoint_sha256: d6a997d177be23e78f2467f15d1fc5cf4726beeb3cb32524370b02b1878fd33c
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/multi50/checkpoints/last.pt
+      teacher_sha256: e2cb78de997468d1b899092990e2b60dc6c0858ec6879cbd74e10031e4b11713
+      dimension: 50
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi50/multi50-otpfm-hclt-h192-f32-lr0.003-b64-n20000-s0-c7d7555d5fe5/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.001554865650832653
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_multi50_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_multi50_hclt.yaml
+    multi5:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi5/multi5-otpfm-hclt-h64-f32-lr0.003-b64-n20000-s0-a5c113c0711c/checkpoints/best.pt
+      checkpoint_sha256: 2e28886826b94ab3443184c8bed48bbe6937a0c43a11462f83bb12a2df6ec2c3
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/multi5/checkpoints/last.pt
+      teacher_sha256: eda0255041659375e03a9353bf895955c2c4c20b0783d2e377aacc79530ea085
+      dimension: 5
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/multi5/multi5-otpfm-hclt-h64-f32-lr0.003-b64-n20000-s0-a5c113c0711c/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0044551979750394825
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_multi5_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_multi5_hclt.yaml
+    sphere:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/sphere/sphere-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-30f704b8526b/checkpoints/best.pt
+      checkpoint_sha256: 1f3458d92a3c3127fa63d55ebf6e9aed1f021994c411db5e6bf62a70fd51084b
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/sphere/checkpoints/last.pt
+      teacher_sha256: bceb4cfe88d47031ec01bfb1dd4bf243897b8999faa85f9f34b1525d3292ad7e
+      dimension: 3
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/sphere/sphere-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-30f704b8526b/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0008881630880447725
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_sphere_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_sphere_hclt.yaml
+    st:
+      checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/st/st-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-7e9362e26b18/checkpoints/best.pt
+      checkpoint_sha256: 662a2f606909926877148277b22b1ac7fe32646a29171abe8b75b2bc50352836
+      checkpoint_step: 20000
+      teacher_checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/st/checkpoints/last.pt
+      teacher_sha256: 5e09f8275d6de6fd0ac7aa80ed300178cfd038736d71dc87374761765712623f
+      dimension: 2
+      source_resolved_config: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/st/st-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-7e9362e26b18/resolved_config.yaml
+      selection_metric: validation_selection_score
+      selection_score: 0.0007770662632538006
+      objective: teacher_velocity_MSE_only
+      source_nll_weight: 0
+      experiment_configs:
+        e3_1: experiments/e3_1/otpfm/velocity_only/otpfm_st_hclt.yaml
+        e3_2: experiments/e3_2/otpfm/velocity_only/otpfm_st_hclt.yaml

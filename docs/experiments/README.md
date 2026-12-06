@@ -334,37 +334,3 @@ test authorization. No test, training or E3.1 evaluation command was run.
 The source-NLL ablation and own-initial-law density–velocity diagnostic are
 prepared separately from E3. Neither has been numerically validated. See
 [the source-density protocol and scripts](SOURCE_DENSITY_ANCHOR.md).
-
-## ST observed-time NLL checkpoint evaluation
-
-`bash scripts/run_e3_st_observed_nll_gpu7.sh` prepares one shared queue of four
-frozen-checkpoint jobs: E3.1 and E3.2 for ALI-CFM and OTP-FM. Add `--dry-run` for
-a metadata-only preview. No training is dispatched. New configs are in each
-experiment/method's `observed_nll_st/` subgroup; previous pilot results are kept.
-
-Both students used observed-time NLL weight 1.5, with held-out U3 excluded from
-density training. ALI-CFM uses the user-selected existing step-20,000 checkpoint
-(LR .003, held-out raw W1 101.2166), originally selected by velocity MSE. OTP-FM
-uses step 15,000 (LR .001, held-out raw W1 126.7308), selected within its run by
-validation MSE plus weighted observed NLL. Its saved objective is negative
-(-.6164413), which is valid for a continuous density. Both checkpoints are
-explicitly pinned; E3 does not compare differently weighted objectives or
-choose a new student. The choices are retrospective, not untouched-test claims.
-
-The held-out U3 protocol matches `source_nll_pilot`: 128 test cells, seed 0,
-1,024 bank draws, 256 tuning/energy draws, full 2D E3.1 HDRs, and E3.2 masks
-`[0]`/`[1]` with 128 conditional draws and teacher bandwidth .1. Report HDR-ECE,
-90% coverage and Energy Score, plus the existing conditional scores/timings.
-Student queries use the PC directly, with zero student ODE evaluations; the
-teacher retains the existing ODE/KDE reference. These are pilot budgets, not
-multi-seed publication-level uncertainty estimates.
-
-All four jobs share physical GPU 7, at most four concurrent workers and a combined
-16 decimal GB VRAM budget. The existing allocator ceiling and controller VRAM
-guard are shared with distillation, including the same per-user GPU-7 lock;
-another budgeted controller must finish before this queue can launch. The guard
-is software enforcement, not hardware isolation. W&B uses project `flow2pc`;
-`WANDB_MODE=offline` is supported. Default outputs:
-`/data/lthung/flow2pc/experiments/st-observed-nll-v1/<e3_1|e3_2>/<alicfm|otpfm>/st/`.
-Combined CSVs, the plan and `_launcher/status.json` live at the batch root.
-Set `ST_OBSERVED_NLL_E3_OUTPUT_ROOT` for a fresh batch.

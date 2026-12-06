@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from flow2pc.pretrain.models.mfm.test_emd import evaluate_run, publish_wandb  # noqa: E402
+from flow2pc.evaluation.mfm_test_emd import evaluate_run, publish_wandb  # noqa: E402
 
 
 def main():

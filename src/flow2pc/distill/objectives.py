@@ -52,45 +52,16 @@ def density_validation_cells(validation, settings, seed):
     return validation[order[:limit]]
 
 
-def observed_density_batch(pools, model_times, observed, heldout, count, rng):
-    """Uniform observed training time, then uniform real rows with replacement.
-
-    This matches pdtung's training_observed_nll protocol. It does not use held-out
-    populations, teacher-generated particles, or the velocity-query RNG stream.
-    """
-    observed = list(observed)
-    if (not observed or len(set(observed)) != len(observed)
-            or set(observed) & set(heldout)
-            or any(type(i) is not int or not 0 <= i < len(pools) for i in observed)
-            or len(model_times) != len(pools)):
-        raise ValueError("Observed NLL requires distinct, valid, non-heldout time indices")
-    if count < 1 or any(not len(pools[i]) for i in observed):
-        raise ValueError("Observed NLL requires nonempty observed training populations")
-    index = observed[int(torch.randint(len(observed), (), generator=rng))]
-    rows = torch.randint(len(pools[index]), (count,), generator=rng)
-    return pools[index][rows.to(pools[index].device)], model_times[index], index
-
-
-@torch.no_grad()
-def validate_observed_density(student, populations, model_times, batch_size):
-    """Equal-time mean NLL on the explicitly declared validation populations."""
-    scores = {str(i): validate_source_density(student, values, model_times[i], batch_size)
-              for i, values in populations.items()}
-    if not scores:
-        raise ValueError("Density validation needs explicitly declared nonempty populations")
-    return sum(scores.values()) / len(scores), scores
-
-
-def combined_validation_loss(velocity_mse, observed_nll, weight):
+def combined_validation_loss(velocity_mse, source_nll, weight):
     """Select within a fixed-lambda run using its full validation objective."""
     if (type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0
             or not math.isfinite(velocity_mse)):
         raise ValueError("Combined validation requires finite velocity MSE and nonnegative weight")
     if weight == 0:
         return float(velocity_mse)
-    if observed_nll is None or not math.isfinite(observed_nll):
+    if source_nll is None or not math.isfinite(source_nll):
         raise ValueError("Combined validation requires finite NLL on its declared validation populations")
-    score = velocity_mse + weight * observed_nll
+    score = velocity_mse + weight * source_nll
     if not math.isfinite(score):
         raise FloatingPointError("Nonfinite combined validation objective")
     return float(score)
@@ -124,34 +95,3 @@ def validate_source_density(student, source, model_time, batch_size):
     total = sum(float(source_nll_per_dimension(student, batch, model_time)) * len(batch)
                 for batch in source.split(batch_size))
     return total / len(source)
-
-
-def observed_nll_per_dimension(student, values, time):
-    """Mean negative log density per coordinate in teacher-input space."""
-    if values.ndim != 2 or not len(values) or values.shape[1] < 1:
-        raise ValueError("Observed NLL requires a nonempty [batch, dimension] tensor")
-    if not torch.isfinite(values).all():
-        raise ValueError("Observed NLL received nonfinite observations")
-    model_time = torch.as_tensor(time, dtype=values.dtype, device=values.device)
-    if model_time.numel() != 1 or not torch.isfinite(model_time).all():
-        raise ValueError("Observed NLL requires one finite model time")
-    log_prob = student.log_prob(values, model_time.reshape(()))
-    if log_prob.shape != (len(values),) or not torch.isfinite(log_prob).all():
-        raise FloatingPointError("Invalid observed log probability")
-    return -log_prob.mean() / values.shape[1]
-
-
-def training_observed_nll(student, data, batch_size, device, generator):
-    """Uniform over observed times, then uniform over rows; preserve global RNG."""
-    observed = list(data.observed_indices)
-    if (not observed or len(set(observed)) != len(observed)
-            or set(observed) & set(data.heldout_indices)):
-        raise ValueError("Observed NLL requires distinct, non-heldout time indices")
-    if batch_size < 1 or any(not len(data.train_marginals[i]) for i in observed):
-        raise ValueError("Observed NLL requires nonempty observed training marginals")
-    position = int(torch.randint(len(observed), (), generator=generator))
-    index = observed[position]
-    source = data.train_marginals[index]
-    rows = torch.randint(len(source), (batch_size,), generator=generator)
-    values = source[rows.to(source.device)].flatten(1).to(device)
-    return observed_nll_per_dimension(student, values, data.times[index]), index

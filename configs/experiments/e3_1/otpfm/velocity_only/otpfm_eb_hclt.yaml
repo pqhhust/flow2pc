@@ -1,0 +1,45 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_1
+dataset: eb
+teacher:
+  name: otpfm
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/eb/checkpoints/last.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/student-sweep-100/otpfm/eb/eb-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-713e83863d81
+  pinned_checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/eb/eb-otpfm-hclt-h256-f32-lr0.002-b64-n20000-s0-713e83863d81/checkpoints/best.pt
+  pinned_checkpoint_sha256: cd1d04780fd114864950f040d40966c95287f7927ea47de17f1005ad8d28b583
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 1024
+  tune_samples: 256
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  hdr_representation: full
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 10000
+logging:
+  project: flow2pc
+  mode: online
+  name: eb-otpfm-e3_1-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_1/otpfm/eb

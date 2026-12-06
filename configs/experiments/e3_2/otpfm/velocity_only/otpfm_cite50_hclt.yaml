@@ -1,0 +1,59 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_2
+dataset: cite50
+teacher:
+  name: otpfm
+  checkpoint: /data/lthung/flow2pc/otp-fm/ali-data-sweep-100/cite50/cite50-c027-h256-l6-lr0.003-b64-w100-tau1-gaussian-imf-s42-8725c92663dd/checkpoints/last.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite50/cite50d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-80b158b91df1
+  pinned_checkpoint: /data/lthung/flow2pc/distill/otpfm/cite-sweep-100/cite50/cite50d-otpfm-hclt-h128-f32-lr0.003-b64-n20000-s0-80b158b91df1/checkpoints/best.pt
+  pinned_checkpoint_sha256: d212837393bff56d45fddabdde3683703c45738bf0a13901c35628555481bf06
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  query_mode: feature_queries
+  query_features:
+  - 1
+  - 2
+  - 3
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 2048
+  tune_samples: 512
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 20000
+  observed_masks:
+  - - 0
+  conditional_draw_sizes:
+  - 256
+  condition_bandwidths:
+  - 0.05
+  - 0.1
+  - 0.2
+  primary_bandwidth: 0.1
+  min_effective_components: 20
+logging:
+  project: flow2pc
+  mode: online
+  name: cite50-otpfm-e3_2-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_2/otpfm/cite50

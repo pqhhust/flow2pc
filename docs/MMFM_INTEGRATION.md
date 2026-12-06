@@ -89,12 +89,16 @@ Per-dataset wrappers live under `scripts/mmfm/distill/` (e.g., `distill_cite5.sh
 
 Held-out populations used for student selection are tuning data, not independent tests. Saved `evaluation.json` reports `teacher_protocol_validation`, direct-PC and ODE population distances, and paired ODE trajectory/endpoint MSE & RMSE from common initial particles.
 
-### Phase 2 (observed-NLL + direct-sampling distillation)
+### Supported student objectives
 
-Phase 2 continues from Phase-1 `best.pt` checkpoints via `scripts/distill_phase2.py`, sweeping `observed_nll_weight` (default `[0.5, 1.0, 1.5, 2.0]`) and writing batches to `outputs/distill/phase2/<batch-id>/` (note: `mmfm/gom` is marked blocked in inventory if its Phase-1 teacher ODE solver differs from Phase 2). Use `--summarize <batch>` for read-only inspection and `--run-remaining <batch>` only when explicitly authorized.
+MFM/MMFM students use velocity-only distillation. All-time NLL and phase-two
+NLL training have been retired. ALI-CFM/OTP-FM additionally support optional
+initial-time density anchoring, as documented in `STUDENT_SWEEPS.md`.
+Checkpoint reevaluation, dataset-native metrics, and direct-PC diagnostics
+remain available independently of the training objective.
 
 ## 5. Scientific Contracts
 
-- Student distillation minimizes velocity MSE against the frozen MMFM teacher's predicted velocity (plus optional `observed_nll_weight * observed_nll_per_dimension` in Phase-2 recipes).
+- Student distillation minimizes velocity MSE against the frozen MMFM teacher's predicted velocity.
 - Snapshot students initialize their free HCLT/Gaussian PC boundary from the earliest observed training marginal (empirical approximation, not a hard density constraint).
 - Evaluation plots use raw coordinates (first two features in high dimensions); metrics always use all features in the explicitly recorded coordinate space. W&B uses project `flow2pc` (`offline` by default in main-results scripts, falling back locally on communication errors).

@@ -14,7 +14,7 @@ from flow2pc.pretrain.models.alicfm.query_policy import resolve_sampler
 from flow2pc.utils.checkpoint import restore_best_checkpoint
 from flow2pc.utils.experiment import ExperimentConfig
 from flow2pc.utils.experiment_protocols import validation_scope
-from flow2pc.utils.mfm_config import validate_resume_training
+from flow2pc.utils.mfm_mmfm_config import validate_resume_training
 from flow2pc.utils.tracking import metric_logger_config
 
 
@@ -122,6 +122,27 @@ def dataset():
     return SimpleNamespace(marginals=frames, train_marginals=frames,
         validation_marginals=frames, observed_indices=[0, 1], heldout_indices=[],
         times=torch.tensor([0., 1.]), source_info={}, normalization={}, split_indices={}, dim=2)
+
+
+@pytest.mark.parametrize("save_comparison", [None, True, False])
+def test_population_evaluation_writes_outputs_with_optional_comparison(monkeypatch, tmp_path, save_comparison):
+    # Exercise the output_dir branch that failed after successful fine-tuning.
+    monkeypatch.setattr(metric_flow, "emd", lambda real, pred, **kwargs:
+                        float((real.mean(0) - pred.mean(0)).norm()))
+    options = {} if save_comparison is None else {"save_comparison": save_comparison}
+    student = Student()
+    report = metric_flow.evaluate(
+        student, SimpleNamespace(velocity=lambda x, t: torch.zeros_like(x)),
+        dataset(), {"samples": 4, "ode_substeps": 1,
+                    "student_selection": "validation_NLL_per_dimension_only"}, "cpu", tmp_path, **options)
+    assert "direct_pc_emd_mean" in report
+    assert report["protocol"]["student_selection"] == "validation_NLL_per_dimension_only"
+    assert "velocity-MSE checkpoint selection" not in report["protocol"]["note"]
+    assert (tmp_path / "evaluation.json").is_file()
+    assert (tmp_path / "trajectories.npz").is_file()
+    assert (tmp_path / "comparison.png").is_file() is (save_comparison is not False)
+    assert (tmp_path / "media.json").is_file() is (save_comparison is not False)
+    assert student.training
 
 
 @pytest.mark.parametrize("broken_samples,broken_velocity", [(True, False), (False, True)])

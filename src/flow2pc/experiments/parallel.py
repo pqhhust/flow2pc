@@ -1,4 +1,4 @@
-"""One shared GPU-7 queue for evaluation-only experiment configurations."""
+"""One shared GPU-1 queue for evaluation-only experiment configurations."""
 
 import argparse
 import copy
@@ -50,13 +50,24 @@ def inspect(task, retry_incomplete=False):
             if task.config["experiment"] == "e3_2" and any(
                     set(features) & set(mask) for mask in task.config["evaluation"]["observed_masks"]):
                 raise ValueError("A conditional query feature is also declared observed")
+        task.selection = select_student(task.config)
         if task.config["experiment"] == "e3_2":
             from flow2pc.experiments.e3_2.config import validate_dimension
             from flow2pc.experiments.selection import teacher_contract
 
             teacher, _ = teacher_contract(task.config["teacher"])
-            validate_dimension(task.config["evaluation"]["observed_masks"], teacher["dataset"].get("dim"))
-        task.selection = select_student(task.config)
+            dimension = teacher["dataset"].get("dim")
+            if dimension is None and task.config["teacher"].get("legacy_metadata"):
+                # Historical tracking metadata predates the dimension field.
+                # Selection already checks teacher identity; use the saved,
+                # teacher-bound dataset contract, never infer a dimension.
+                student_manifest = read_json(Path(task.selection["run_dir"]) / "manifest.json")
+                dataset = student_manifest.get("dataset", {})
+                if (student_manifest.get("teacher_sha256") != task.selection["teacher_sha256"]
+                        or dataset.get("name") != task.config["dataset"]):
+                    raise ValueError("Legacy dimension metadata differs from the selected teacher/dataset")
+                dimension = dataset.get("dim")
+            validate_dimension(task.config["evaluation"]["observed_masks"], dimension)
         task.error = ""
         state = read_json(task.output / "status.json")
         binding = read_json(task.output / "binding.json")
@@ -114,10 +125,8 @@ def report(args, tasks, active, state):
         if path.is_file():
             with path.open() as stream:
                 audits.extend({"experiment": task.config["experiment"], **row} for row in csv.DictReader(stream))
-    write_csv(args.output_root / "summary.csv", summary)
-    write_csv(args.output_root / "comparisons.csv", comparisons)
-    write_csv(args.output_root / "fidelity_summary.csv", fidelity)
-    write_csv(args.output_root / "dataset_audit.csv", audits)
+    # Publish liveness/final state first: a CSV reporting error must not leave
+    # exited workers permanently reported as running during queue cleanup.
     write_json(args.output_root / "_launcher/status.json", {
         "status": state, "experiment": args.experiment, "total": len(tasks),
         "counts": {name: sum(task.status == name for task in tasks)
@@ -127,9 +136,15 @@ def report(args, tasks, active, state):
         "active": [{"run": worker["task"].name, "gpu": worker["device"], "pid": worker["process"].pid}
                    for worker in active],
     })
+    write_csv(args.output_root / "summary.csv", summary)
+    write_csv(args.output_root / "comparisons.csv", comparisons)
+    write_csv(args.output_root / "fidelity_summary.csv", fidelity)
+    write_csv(args.output_root / "dataset_audit.csv", audits)
 
 
 def parser():
+    from flow2pc.utils.gpu_budget import PHYSICAL_GPU
+
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--experiment", choices=[*sorted(EXPERIMENTS), "e3_all"], default="e3_1",
                      help="e3_all queues E3.1 and E3.2 together under one VRAM budget")
@@ -138,7 +153,7 @@ def parser():
                      help="Dataset profiles from the experiment's YAMLs, or all")
     cli.add_argument("--preset-subdir", default="", help="Optional named config subgroup under each teacher folder")
     cli.add_argument("--output-root", type=Path)
-    cli.add_argument("--gpus", default="7", choices=("7",))
+    cli.add_argument("--gpus", default=str(PHYSICAL_GPU), choices=(str(PHYSICAL_GPU),))
     cli.add_argument("--gpu-memory-budget-gb", type=float, default=16)
     cli.add_argument("--workers-per-gpu", type=int, default=4)
     cli.add_argument("--max-parallel", type=int, default=4)
@@ -161,7 +176,7 @@ def main(argv=None):
     except ValueError as error:
         cli.error(str(error))
     if args.max_parallel > args.workers_per_gpu:
-        cli.error("--max-parallel cannot exceed --workers-per-gpu on GPU 7")
+        cli.error(f"--max-parallel cannot exceed --workers-per-gpu on GPU {args.gpus}")
     if (min(args.workers_per_gpu, args.max_parallel, args.threads) < 1 or args.worker_retries < 0
             or any(not math.isfinite(v) or v <= 0 for v in (args.min_free_gb, args.min_disk_free_gb))
             or len(set(args.methods)) != len(args.methods)
@@ -190,11 +205,18 @@ def main(argv=None):
                     if config["experiment"] != phase or config["teacher"]["name"] != method:
                         raise ValueError(f"Experiment preset disagrees with its folder: {path}")
                     presets[key] = config
-        datasets = sorted({dataset for _, _, dataset in presets}) if args.datasets == ["all"] else args.datasets
-        if not datasets:
+        phase_datasets = {
+            phase: (sorted({dataset for p, _, dataset in presets if p == phase})
+                    if args.datasets == ["all"] else args.datasets)
+            for phase in phases
+        }
+        if any(not datasets for datasets in phase_datasets.values()):
             raise ValueError("No experiment presets found")
         for phase in phases:
-            for dataset in datasets:
+            # "all" means the available presets in each phase. A 1D Beijing
+            # marginal is valid for E3.1 but has no E3.2 coordinate split.
+            # Explicit dataset lists still require every requested preset.
+            for dataset in phase_datasets[phase]:
                 for method in args.methods:
                     if (phase, method, dataset) not in presets:
                         raise ValueError(f"No {phase} preset for {method}/{dataset}")

@@ -1,0 +1,55 @@
+# Fresh-training recipe ranked 2 by completed 20k held-out direct-PC W1 (retrospective).
+# Source: /data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.3-lr0.005-h256-f16-n20000-s0-73e86105c737
+# Source W1: 105.0078586786094; selected step: 20000.
+# Sweep overrides the budget to 10k/15k and training seed to 0/1/2/3.
+stage: distill
+seed: 0
+teacher:
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/st/checkpoints/last.pt
+  format: framework
+  name: alicfm
+student:
+  name: hclt
+  params:
+    num_latents: 256
+    time_embedding_dim: 16
+    time_feature_seed: 0
+distillation:
+  sampler:
+    name: teacher_interpolant
+    params: {}
+  device: cuda:0
+  steps: 10000
+  batch_size: 64
+  lr: 0.005
+  validate_every: 1000
+  checkpoint_every: 1000
+  log_every: 100
+  validation_batches: 4
+  validation_batch_size: 128
+  validation_scope: observed_rows
+  resume: true
+  source_nll_weight: 0.3
+  source_nll_validation: true
+  checkpoint_selection: validation_objective
+  validation_population_metrics: false
+logging:
+  mode: online
+  project: flow2pc
+  name: st-alicfm-short-budget-rank02
+output:
+  dir: /data/lthung/flow2pc/distill/alicfm-initial-nll-short-budget-manual/st/rank02
+evaluation:
+  enabled: true
+  num_samples: 512
+  metric_samples: 512
+  seed: 2026
+  batch_size: 64
+  tolerance: 1.0e-05
+  max_nfe: 50000
+  solver: rk4
+  ode_steps: 100
+  metric_space: historical
+  source_split: all
+  reference_split: all
+  direct_pc_only: true
