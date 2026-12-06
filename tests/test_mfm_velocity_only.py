@@ -10,7 +10,7 @@ from flow2pc.distill import runner, sampling
 from flow2pc.distill.student import build_student_from_config
 from flow2pc.pc.gaussian_pc import TimeDependentGaussianPC
 from flow2pc.pc.hclt_pc import TimeDependentHCLTPC
-from flow2pc.utils.mfm_config import checkpoint_training_config
+from flow2pc.utils.mfm_mmfm_config import checkpoint_training_config
 from flow2pc.utils.experiment import ExperimentConfig
 
 

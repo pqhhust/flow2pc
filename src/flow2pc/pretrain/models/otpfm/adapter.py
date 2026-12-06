@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from flow2pc.pretrain.base import validate_query
-from flow2pc.utils.checkpoint import load_teacher_artifact, sha256
+from flow2pc.utils.checkpoint import load_teacher_artifact, sha256, verify_source_provenance
 
 from ._source.factory import create_model, create_potentials
 
@@ -66,9 +66,12 @@ def load(checkpoint, device="cpu"):
     if manifest["method"] != "otpfm":
         raise ValueError("Expected an OTP-FM teacher checkpoint")
     source = Path(__file__).with_name("_source")
+    expected_source, actual_source = {}, {}
     for record in manifest["source_provenance"]["files"]:
-        if sha256(source / record["migrated_file"]) != record["migrated_sha256"]:
-            raise ValueError("OTP-FM source differs from the checkpoint's recorded implementation")
+        local = source / record["migrated_file"]
+        expected_source[record["migrated_file"]] = record["migrated_sha256"]
+        actual_source[record["migrated_file"]] = sha256(local) if local.is_file() else None
+    verify_source_provenance(expected_source, actual_source, "OTP-FM source")
     config = manifest["model_config"]["native_config"]
     model = create_model(config, manifest["model_config"]["dim"], create_potentials(config), device)
     model.load_state_dict(payload["model_state_dict"], strict=True)

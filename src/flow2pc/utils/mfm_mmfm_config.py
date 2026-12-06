@@ -2,7 +2,25 @@
 import math
 from copy import deepcopy
 
-from flow2pc.utils.combinations import validate_combination
+def validate_combination(dataset_name, teacher_name, *, task="distill", context=None):
+    from flow2pc.data.metric_registry import dataset_spec, resolve_factory
+
+    if teacher_name not in ("mfm", "metric_flow", "mmfm"):
+        raise ValueError(f"Unsupported MFM teacher: {teacher_name}")
+    if teacher_name == "mmfm" and dataset_name not in ("arch", "sphere", "lidar", "mfm_snapshots"):
+        raise ValueError("MMFM supports arch, sphere, lidar, and mfm_snapshots")
+    spec = dataset_spec(dataset_name)
+    if spec.pipeline != "metric":
+        raise ValueError(
+            f"Teacher {teacher_name} (metric) cannot use dataset "
+            f"{dataset_name} ({spec.pipeline})"
+        )
+    if task != "distill":
+        raise ValueError(
+            "metric_flow distillation config validation only supports task='distill'"
+        )
+    if spec.validate:
+        resolve_factory(spec.validate)(context or {})
 
 
 def checkpoint_training_config(checkpoint, *, resume=False):
@@ -54,7 +72,7 @@ def validate_config(config):
         options = config.teacher.get("options", {})
         if set(options) - {"source_root", "checkpoint_sha256"}:
             raise ValueError("MMFM teacher options only support source_root and checkpoint_sha256")
-        if "checkpoint_sha256" in options or config.training.get("selection_metric") in ("teacher_rollout", "direct_w1", "direct_w2"):
+        if "checkpoint_sha256" in options or config.training.get("selection_metric") in ("teacher_rollout", "student_ode_rollout", "direct_w1", "direct_w2"):
             expected = options.get("checkpoint_sha256")
             if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
                 raise ValueError("MMFM teacher rollout selection requires a pinned checkpoint_sha256")
@@ -65,6 +83,8 @@ def validate_config(config):
             "metric_flow config must specify checkpoint_path and options.geopath_checkpoint"
         )
     compatibility = config.teacher.get("options", {}).get("source_compatibility")
+    if config.teacher.get("options", {}).get("allow_revision_only_source_drift"):
+        raise ValueError("Revision-only source compatibility is reserved for frozen-checkpoint reevaluation, not training")
     compatibility_seeds = {"gom_seed42_reviewed_v1": (42,), "st_fold2_reviewed_v1": (456,),
                            "st_fold1_seed42_reviewed_v1": (42,), "arch_seed42_legacy_v1": (42,),
                            "sphere_seed42_legacy_v1": (42,), "lidar_seed42_legacy_v1": (42,)}
@@ -204,6 +224,11 @@ def validate_config(config):
             "raw_coordinates_float64",
             "paired_trajectory_from_initial",
             "teacher_baseline_dir",
+            "phase1_teacher_report",
+            "phase1_teacher_report_sha256",
+            "phase1_teacher_pending_reason",
+            "phase2_source_from_initial",
+            "phase2_match_phase1_solver",
         },
         "wandb": {"mode", "project", "group", "run_name"},
     }
@@ -223,7 +248,7 @@ def validate_config(config):
             raise ValueError(f"{key} must be positive")
     if config.training.get("validation_scope", "dataset") not in ("dataset", "observed_rows", "heldout_times"):
         raise ValueError("Invalid validation_scope")
-    if config.training.get("selection_metric", "velocity_mse") not in ("velocity_mse", "teacher_rollout", "direct_w1", "direct_w2"):
+    if config.training.get("selection_metric", "velocity_mse") not in ("velocity_mse", "teacher_rollout", "student_ode_rollout", "direct_w1", "direct_w2"):
         raise ValueError("Invalid selection_metric")
     objective = config.training.get("objective", "velocity_mse")
     query_sampler = config.training.get("query_sampler", "method_path")
@@ -289,7 +314,7 @@ def validate_config(config):
         config.training["rollout_protocol"] != "cell_tracking_full_mask"
         or config.teacher["name"] == "mmfm"
         or config.dataset["name"] != "mfm_snapshots"
-        or config.training.get("selection_metric") != "teacher_rollout"
+        or config.training.get("selection_metric") not in ("teacher_rollout", "student_ode_rollout")
     ):
         raise ValueError("rollout_protocol requires MFM snapshot teacher_rollout with cell_tracking_full_mask")
     if config.training.get("source_initialization", "legacy") not in ("legacy", "empirical"):

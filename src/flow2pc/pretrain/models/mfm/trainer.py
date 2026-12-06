@@ -178,7 +178,7 @@ def _prepare_output_data(resolved):
 def run(resolved):
     if resolved.get("backend") == "snapshots":
         from flow2pc.pretrain.models.mfm.snapshots import run as run_snapshots
-        from flow2pc.pretrain.models.mfm.test_emd import evaluate_run, publish_wandb
+        from flow2pc.evaluation.mfm_test_emd import evaluate_run, publish_wandb
         from flow2pc.utils.checkpoint import atomic_json
 
         resolved = reserve_snapshot_output(resolved)

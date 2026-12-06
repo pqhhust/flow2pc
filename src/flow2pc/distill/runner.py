@@ -40,7 +40,14 @@ from flow2pc.distill.validation import (
 from flow2pc.utils.tracking import LocalLogger, log_population_metrics, metric_logger_config
 from flow2pc.pretrain.models.mfm.checkpoint_adapter import load_teacher as load_mfm_teacher
 from flow2pc.pretrain.runner import load_teacher
-from flow2pc.utils.checkpoint import atomic_json, atomic_path, identity, restore_best_checkpoint, sha256
+from flow2pc.utils.checkpoint import (
+    atomic_json,
+    atomic_path,
+    identity,
+    restore_best_checkpoint,
+    sha256,
+    verify_source_provenance,
+)
 from flow2pc.utils.experiment import ExperimentConfig
 from flow2pc.utils.experiment_protocols import dataset_tag, validation_scope
 from flow2pc.utils.seed import seed_everything
@@ -57,6 +64,7 @@ NATIVE_SINGLE_CELL_RUNTIME_FILES = (
     "src/flow2pc/data/metric_base.py",
     "src/flow2pc/data/metric_registry.py",
     "src/flow2pc/distill/runner.py",
+    "src/flow2pc/distill/objectives.py",
     "src/flow2pc/distill/mfm_mmfm_direct_sampling.py",
     "src/flow2pc/distill/rollout_validation.py",
     "src/flow2pc/distill/sampling.py",
@@ -104,10 +112,17 @@ def audit_reference_source(revision, source):
         historical = hashlib.sha256(result.stdout).hexdigest()
         current = fingerprint(REPO_ROOT / name)
         if name in NATIVE_SINGLE_CELL_REVIEWED_DRIFT:
-            if (historical, current) != NATIVE_SINGLE_CELL_REVIEWED_DRIFT[name]:
-                raise ValueError(f"Unreviewed native single-cell adapter drift: {name}")
+            verify_source_provenance(
+                NATIVE_SINGLE_CELL_REVIEWED_DRIFT[name],
+                (historical, current),
+                f"Native single-cell adapter ({name})",
+            )
         elif historical != current:
-            raise ValueError(f"Native single-cell inference source differs from Git revision: {name}")
+            verify_source_provenance(
+                historical,
+                current,
+                f"Native single-cell inference source ({name})",
+            )
         compared[name] = {"historical_git_sha256": historical, "current_sha256": current}
     return {"recorded_git_revision": revision, "files": compared,
             "limitation": "native checkpoints do not record source-file hashes; historical worktree state is unknown",
@@ -134,8 +149,11 @@ def verify_native_single_cell_inputs(config, data_path, seed, provenance):
     if not config.get("repo_path") or not data_path:
         raise ValueError("Native single-cell configuration requires explicit source and data paths")
     source, data_path = Path(config["repo_path"]).resolve(), Path(data_path).resolve()
-    if audit_reference_source(provenance.get("teacher_source_revision"), source) != provenance.get("reference_source_audit"):
-        raise ValueError("Native single-cell reference-source audit differs from configuration")
+    verify_source_provenance(
+        provenance.get("reference_source_audit"),
+        audit_reference_source(provenance.get("teacher_source_revision"), source),
+        "Native single-cell reference-source audit",
+    )
     if str(data_path) != provenance.get("data_path") or fingerprint(data_path) != provenance.get("data_sha256"):
         raise ValueError("Native single-cell data file differs from the prepared configuration")
     flow, geo = Path(config["checkpoint_path"]).resolve(), Path(config["geopath_checkpoint"]).resolve()
@@ -148,13 +166,25 @@ def verify_native_single_cell_inputs(config, data_path, seed, provenance):
     if not isinstance(expected_source, dict) or {"files", "adapter_files", "revision", "runtime_files"} - expected_source.keys():
         raise ValueError("Incomplete native single-cell source provenance")
     runtime = expected_source.get("runtime_files", {})
-    if source_identity(source) != {key: expected_source[key] for key in ("files", "adapter_files", "revision")}:
-        raise ValueError("Native single-cell source changed since configuration preparation")
+    current_source = source_identity(source)
+    recorded_source = {key: expected_source[key] for key in ("files", "adapter_files", "revision")}
+    if current_source != recorded_source:
+        same_files = (current_source["files"] == recorded_source["files"]
+                      and current_source["adapter_files"] == recorded_source["adapter_files"])
+        if not config.get("allow_revision_only_source_drift") or not same_files:
+            verify_source_provenance(recorded_source, current_source, "Native single-cell source")
     if set(runtime) != set(NATIVE_SINGLE_CELL_RUNTIME_FILES):
         raise ValueError("Incomplete native single-cell runtime provenance")
-    for relative, expected in runtime.items():
-        if fingerprint(REPO_ROOT / relative) != expected:
-            raise ValueError(f"Native single-cell runtime changed: {relative}")
+    actual_runtime = {relative: fingerprint(REPO_ROOT / relative) for relative in runtime}
+    verify_source_provenance(runtime, actual_runtime, "Native single-cell runtime")
+    if current_source != recorded_source:
+        return {"recorded_revision": recorded_source["revision"],
+                "current_revision": current_source["revision"],
+                "source_and_adapter_hashes_identical": (
+                    current_source["files"] == recorded_source["files"]
+                    and current_source["adapter_files"] == recorded_source["adapter_files"]
+                )}
+    return None
 
 
 def verify_loaded_native_single_cell(teacher, data, provenance):
@@ -746,8 +776,8 @@ def _checkout_runtime_identity():
         "main.py", "src/flow2pc/distill/runner.py",
         "src/flow2pc/distill/sampling.py", "src/flow2pc/distill/student.py",
         "src/flow2pc/distill/rollout_validation.py",
-        "src/flow2pc/distill/mfm_mmfm_direct_sampling.py",
-        "src/flow2pc/evaluation/metric_flow.py", "src/flow2pc/evaluation/mfm_cell_tracking.py",
+        "src/flow2pc/distill/objectives.py", "src/flow2pc/distill/mfm_mmfm_direct_sampling.py",
+        "src/flow2pc/evaluation/metric_flow.py", "src/flow2pc/evaluation/mfm_datasets.py",
         "src/flow2pc/utils/mfm_mmfm_config.py", "src/flow2pc/pc/hclt_pc.py",
         "src/flow2pc/pc/gaussian_pc.py", "scripts/mmfm/distill_main_results.py",
         "scripts/mfm/distill_main_results.py",
@@ -784,6 +814,92 @@ def _identity(teacher, data):
         result["native_single_cell_provenance"] = teacher.metadata["native_single_cell_provenance"]
         result["model_times"] = data.times.tolist()
     return result
+
+
+def scientific_identity(value):
+    """Retain teacher/data/split/normalization/protocol fields; strip volatile Python-code hashes."""
+    value = deepcopy(value)
+    value.pop("checkout_runtime_sha256", None)
+    native = value.get("native_single_cell_provenance")
+    if isinstance(native, dict):
+        current = native.get("current_source")
+        if isinstance(current, dict):
+            current.pop("runtime_files", None)
+            current.pop("revision", None)
+            current.pop("files", None)
+            current.pop("adapter_files", None)
+        native.pop("reference_source_audit", None)
+
+    def without_runtime(record):
+        if isinstance(record, dict):
+            return {
+                key: without_runtime(item)
+                for key, item in record.items()
+                if key not in (
+                    "runtime_files", "runtime_identity", "revision",
+                    "compatibility_loader_sha256", "source_provenance_audit",
+                )
+            }
+        if isinstance(record, list):
+            return [without_runtime(item) for item in record]
+        return record
+
+    if "source_compatibility" in value:
+        value["source_compatibility"] = without_runtime(value["source_compatibility"])
+    return value
+
+
+def verify_student_identity(saved_identity, current_identity, label="Student checkpoint", *, strict=None):
+    """Strictly verify teacher/data/split identity; warn by default on Python-file hash drift."""
+    if not isinstance(saved_identity, dict) or scientific_identity(saved_identity) != scientific_identity(current_identity):
+        raise ValueError(f"{label} teacher, data, normalization, or split differs")
+    return verify_source_provenance(
+        saved_identity, current_identity, f"{label} runtime source", strict=strict,
+    )
+
+
+def _load_snapshot_with_revision_audit(options, device):
+    """Load a bound snapshot if only its Git revision changed, retaining all file hashes."""
+    from flow2pc.pretrain.models.mfm import snapshots
+    from flow2pc.pretrain.models.mfm.adapter import MetricPathSampler, MetricVelocity
+    from flow2pc.pretrain.models.mfm.base import LoadedTeacher
+    from flow2pc.pretrain.models.mfm.model import network_from_checkpoint
+
+    flow_path = snapshots.path(options["checkpoint_path"])
+    geo_path = snapshots.path(options["geopath_checkpoint"])
+    pair = json.loads((flow_path.parent.parent / "teacher_pair.json").read_text())
+    binding = pair["binding"]
+    if binding.get("format") != snapshots.FORMAT or snapshots.digest(binding) != pair["binding_identity"]:
+        raise ValueError("Invalid MFM checkpoint pair manifest")
+    payloads = {}
+    for role, path in (("flow", flow_path), ("geopath", geo_path)):
+        if snapshots.fingerprint(path) != pair["files"][role]["sha256"]:
+            raise ValueError(f"MFM {role} checkpoint pair checksum mismatch")
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+        if payload.get("binding") != binding or payload.get("role") != role:
+            raise ValueError(f"MFM {role} checkpoint pair binding mismatch")
+        payloads[role] = payload
+    source = snapshots.path(options["repo_path"])
+    current, recorded = snapshots.source_identity(source), binding["source"]
+    source_audit = verify_source_provenance(
+        {"files": recorded.get("files"), "adapter_files": recorded.get("adapter_files")},
+        {"files": current.get("files"), "adapter_files": current.get("adapter_files")},
+        "MFM source or adapter files",
+    )
+    args = binding["args"]
+    flow = network_from_checkpoint(payloads["flow"], args, repo_path=source).to(device)
+    geo = network_from_checkpoint(payloads["geopath"], args, geopath=True, repo_path=source).to(device)
+    model = MetricVelocity(flow, (args["dim"],)).eval().requires_grad_(False)
+    metadata = {**binding, "repo_path": str(source), "sample_shape": [args["dim"]],
+                "flow_sha256": snapshots.fingerprint(flow_path),
+                "geopath_sha256": snapshots.fingerprint(geo_path),
+                "source_provenance_audit": source_audit}
+    if current != recorded:
+        metadata["revision_only_source_drift"] = {
+            "recorded_revision": recorded["revision"], "current_revision": current["revision"],
+            "source_and_adapter_hashes_identical": source_audit["status"] == "matched"}
+    return LoadedTeacher(model, metadata, path_sampler=MetricPathSampler(
+        geo, sigma=args["sigma"], ot_method=args["optimal_transport_method"]))
 
 
 def _rng():
@@ -828,6 +944,7 @@ def load_resources(config, device):
     legacy_sphere_compatibility = teacher_options.pop("legacy_sphere_compatibility", None)
     legacy_lidar_compatibility = teacher_options.pop("legacy_lidar_compatibility", None)
     native_provenance = teacher_options.pop("native_single_cell_provenance", None)
+    phase2_legacy_runtime_review = teacher_options.pop("phase2_legacy_runtime_review", None)
     if compatibility and native_provenance:
         raise ValueError("Cannot combine snapshot and native teacher provenance modes")
     if legacy_arch_compatibility is not None and compatibility != "arch_seed42_legacy_v1":
@@ -836,10 +953,11 @@ def load_resources(config, device):
         raise ValueError("Legacy Sphere checkpoint metadata requires sphere_seed42_legacy_v1 compatibility")
     if legacy_lidar_compatibility is not None and compatibility != "lidar_seed42_legacy_v1":
         raise ValueError("Legacy LiDAR checkpoint metadata requires lidar_seed42_legacy_v1 compatibility")
+    native_source_drift = None
     if native_provenance is not None:
         if config.dataset["name"] != native_provenance.get("family"):
             raise ValueError("Native single-cell data family differs from teacher provenance")
-        verify_native_single_cell_inputs(
+        native_source_drift = verify_native_single_cell_inputs(
             teacher_options, config.dataset.get("data_dir"), seed, native_provenance)
     if compatibility:
         if config.dataset["name"] != "mfm_snapshots":
@@ -847,36 +965,36 @@ def load_resources(config, device):
         if compatibility == "arch_seed42_legacy_v1":
             if legacy_arch_compatibility is None:
                 raise ValueError("Legacy Arch compatibility record is missing")
-            from flow2pc.pretrain.models.mfm.arch_legacy_compat import load_teacher as load_compatible
+            from flow2pc.pretrain.models.mfm.legacy_compat import arch as compat_loader
 
-            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
-                                      legacy_arch_compatibility, device)
+            teacher = compat_loader.load_teacher(teacher_options, config.dataset.get("data_dir"),
+                                                 legacy_arch_compatibility, device)
         elif compatibility == "sphere_seed42_legacy_v1":
             if legacy_sphere_compatibility is None:
                 raise ValueError("Legacy Sphere compatibility record is missing")
-            from flow2pc.pretrain.models.mfm.sphere_legacy_compat import load_teacher as load_compatible
+            from flow2pc.pretrain.models.mfm.legacy_compat import sphere as compat_loader
 
-            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
-                                      legacy_sphere_compatibility, device)
+            teacher = compat_loader.load_teacher(teacher_options, config.dataset.get("data_dir"),
+                                                 legacy_sphere_compatibility, device)
         elif compatibility == "lidar_seed42_legacy_v1":
             if legacy_lidar_compatibility is None:
                 raise ValueError("Legacy LiDAR compatibility record is missing")
-            from flow2pc.pretrain.models.mfm.lidar_legacy_compat import load_teacher as load_compatible
+            from flow2pc.pretrain.models.mfm.legacy_compat import lidar as compat_loader
 
-            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"),
-                                      legacy_lidar_compatibility, device)
-        elif compatibility == "gom_seed42_reviewed_v1":
-            from flow2pc.pretrain.models.mfm.gom_seed42_compat import load_teacher as load_compatible
-        elif compatibility == "st_fold2_reviewed_v1":
-            from flow2pc.pretrain.models.mfm.st_fold2_compat import load_teacher as load_compatible
-        elif compatibility == "st_fold1_seed42_reviewed_v1":
-            from flow2pc.pretrain.models.mfm.st_fold1_compat import load_teacher as load_compatible
+            teacher = compat_loader.load_teacher(teacher_options, config.dataset.get("data_dir"),
+                                                 legacy_lidar_compatibility, device)
+        elif compatibility in ("gom_seed42_reviewed_v1", "st_fold2_reviewed_v1", "st_fold1_seed42_reviewed_v1"):
+            from flow2pc.pretrain.models.mfm.legacy_compat import REVIEWED_MODES
+
+            teacher = REVIEWED_MODES[compatibility].load_teacher(teacher_options, config.dataset.get("data_dir"), device)
         else:
             raise ValueError("Unsupported MFM source compatibility mode")
-        if compatibility not in ("arch_seed42_legacy_v1", "sphere_seed42_legacy_v1", "lidar_seed42_legacy_v1"):
-            teacher = load_compatible(teacher_options, config.dataset.get("data_dir"), device)
     else:
-        teacher = load_mfm_teacher(teacher_options, device)
+        if (teacher_options.get("allow_revision_only_source_drift")
+                and config.dataset["name"] == "mfm_snapshots"):
+            teacher = _load_snapshot_with_revision_audit(teacher_options, device)
+        else:
+            teacher = load_mfm_teacher(teacher_options, device)
     data_options = {
         **config.dataset.get("options", {}),
         "name": config.dataset["name"],
@@ -888,7 +1006,116 @@ def load_resources(config, device):
     data = load_dataset(data_options, {"teacher_metadata": teacher.metadata})
     if native_provenance is not None:
         verify_loaded_native_single_cell(teacher, data, native_provenance)
+        if native_source_drift:
+            teacher.metadata["revision_only_source_drift"] = native_source_drift
+    if phase2_legacy_runtime_review:
+        teacher.metadata["phase2_legacy_runtime_review"] = phase2_legacy_runtime_review
     return teacher, data
+
+
+def load_reevaluation_resources(config, device, saved_identity):
+    """Restore a frozen Phase-1 teacher despite audited execution-code drift.
+
+    This path is only for checkpoint evaluation. Training and resume continue to
+    use load_resources and their original strict runtime identity checks.
+    """
+    from dataclasses import replace
+    from flow2pc.pretrain.models.mfm.snapshots import source_identity
+
+    if config.teacher["name"] == "mmfm":
+        teacher, data = load_resources(config, device)
+        audit = {"mode": "phase1_checkpoint_reevaluation", "teacher_source": "strict_mmfm_loader"}
+        recorded_runtime = {}
+    else:
+        options = deepcopy(config.teacher.get("options", {}))
+        source = options.get("repo_path")
+        if not source:
+            raise ValueError("Phase-1 MFM reevaluation requires a recorded source path")
+        current_source = source_identity(source)
+        audit = {"mode": "phase1_checkpoint_reevaluation",
+                 "teacher_source": "source_and_adapter_hashes_checked",
+                 "recorded_revision": None, "current_revision": current_source["revision"]}
+        recorded_runtime = {}
+        native = options.get("native_single_cell_provenance")
+        legacy_keys = ("legacy_arch_compatibility", "legacy_sphere_compatibility",
+                       "legacy_lidar_compatibility")
+        legacy = next((key for key in legacy_keys if key in options), None)
+        if native is not None:
+            recorded = native["current_source"]
+            verify_source_provenance(
+                {"files": recorded.get("files"), "adapter_files": recorded.get("adapter_files")},
+                {"files": current_source["files"], "adapter_files": current_source["adapter_files"]},
+                "MFM source/adapter files",
+            )
+            audit["recorded_revision"] = recorded["revision"]
+            recorded_runtime = recorded.get("runtime_files", {})
+            updated = deepcopy(native)
+            updated["current_source"] = {**current_source, "runtime_files": {
+                name: fingerprint(REPO_ROOT / name)
+                for name in NATIVE_SINGLE_CELL_RUNTIME_FILES}}
+            options["native_single_cell_provenance"] = updated
+        elif legacy is not None:
+            recorded = options[legacy]
+            historical_source = recorded["source"]["runtime_identity"]
+            verify_source_provenance(
+                {"files": historical_source.get("files"), "adapter_files": historical_source.get("adapter_files")},
+                {"files": current_source["files"], "adapter_files": current_source["adapter_files"]},
+                "MFM source/adapter files",
+            )
+            audit["recorded_revision"] = historical_source["revision"]
+            recorded_runtime = recorded.get("runtime_files",
+                                            recorded.get("runtime_identity", {}).get("runtime_files", {}))
+            from flow2pc.pretrain.models.mfm.legacy_compat import LEGACY_PROFILES
+
+            legacy_name = legacy.removeprefix("legacy_").removesuffix("_compatibility")
+            inspect = LEGACY_PROFILES[legacy_name].inspect
+            current = inspect(config.teacher["checkpoint_path"], options["geopath_checkpoint"],
+                              config.dataset.get("data_dir"), source)
+            def stable(value):
+                if isinstance(value, dict):
+                    return {key: stable(item) for key, item in value.items()
+                            if key not in ("revision", "runtime_identity", "runtime_files",
+                                           "compatibility_loader_sha256")}
+                if isinstance(value, list):
+                    return [stable(item) for item in value]
+                return value
+            if stable(recorded) != stable(current):
+                raise ValueError("MFM checkpoint/data provenance differs beyond execution-code hashes")
+            options[legacy] = current
+        elif options.get("source_compatibility") is None:
+            flow = Path(config.teacher["checkpoint_path"]).resolve()
+            pair = json.loads((flow.parent.parent / "teacher_pair.json").read_text())
+            recorded = pair["binding"]["source"]
+            verify_source_provenance(
+                {"files": recorded.get("files"), "adapter_files": recorded.get("adapter_files")},
+                {"files": current_source["files"], "adapter_files": current_source["adapter_files"]},
+                "MFM source/adapter files",
+            )
+            audit["recorded_revision"] = recorded["revision"]
+            options["allow_revision_only_source_drift"] = True
+        else:
+            audit["teacher_source"] = "reviewed_legacy_adapter_loader"
+        teacher, data = load_resources(replace(config, teacher={**config.teacher, "options": options}), device)
+
+    current_identity = _identity(teacher, data)
+    volatile = {"checkout_runtime_sha256", "source_compatibility",
+                "native_single_cell_provenance"}
+    recorded_science = {key: value for key, value in saved_identity.items() if key not in volatile}
+    current_science = {key: value for key, value in current_identity.items() if key not in volatile}
+    if recorded_science != current_science:
+        differing = sorted(key for key in set(recorded_science) | set(current_science)
+                           if recorded_science.get(key) != current_science.get(key))
+        raise ValueError(f"Phase-1 teacher/data identity differs: {differing}")
+    old_runtime = saved_identity.get("checkout_runtime_sha256", {})
+    new_runtime = current_identity.get("checkout_runtime_sha256", {})
+    audit["runtime_files_changed"] = sorted(
+        key for key in set(old_runtime) | set(new_runtime)
+        if old_runtime.get(key) != new_runtime.get(key))
+    audit["teacher_runtime_files_changed"] = sorted(
+        key for key, expected in recorded_runtime.items()
+        if not (REPO_ROOT / key).is_file() or fingerprint(REPO_ROOT / key) != expected)
+    audit["checkpoint_teacher_data_identity_verified"] = True
+    return teacher, data, audit
 
 
 def _run_metric(config):
@@ -926,7 +1153,7 @@ def _run_metric(config):
     if output.exists() and any(output.iterdir()) and not resume_path:
         raise FileExistsError(f"Refusing to overwrite nonempty run: {output}")
     teacher, data = load_resources(config, device)
-    if not is_mmfm and training.get('selection_metric', 'velocity_mse') == 'teacher_rollout':
+    if not is_mmfm and training.get("selection_metric", "velocity_mse") in ("teacher_rollout", "student_ode_rollout"):
         # The geopath is part of the frozen teacher used to draw query points.
         teacher.path_sampler.network.eval().requires_grad_(False)
     identity = _identity(teacher, data)
@@ -938,7 +1165,7 @@ def _run_metric(config):
                                    query_ode_substeps=training.get("query_ode_substeps", 16),
                                    query_origin="earliest_observed_empirical_rows",
                                    query_time="uniform_model_time_shared_per_batch_clipped_1e-5")
-    if training.get("selection_metric", "velocity_mse") == "teacher_rollout":
+    if training.get("selection_metric", "velocity_mse") in ("teacher_rollout", "student_ode_rollout"):
         from flow2pc.distill.rollout_validation import validation_protocol as rollout_protocol
         if is_mmfm:
             validation_protocol = rollout_protocol(data, teacher, config.evaluation)
@@ -946,6 +1173,8 @@ def _run_metric(config):
             validation_protocol = rollout_protocol(
                 data, teacher,
                 cell_tracking_full_mask=training.get("rollout_protocol") == "cell_tracking_full_mask")
+        if training["selection_metric"] == "student_ode_rollout":
+            validation_protocol["selection"] = "student_ode_rollout_metric"
     if training.get("selection_metric") in ("direct_w1", "direct_w2"):
         from flow2pc.distill.mfm_mmfm_direct_sampling import validation_protocol as direct_protocol
         validation_protocol = direct_protocol(data, teacher, training, config.evaluation)
@@ -954,10 +1183,8 @@ def _run_metric(config):
         if resume_path
         else None
     )
-    if checkpoint and checkpoint.get("identity") != identity:
-        raise ValueError(
-            "Resume teacher, data, normalization, or split differs from checkpoint"
-        )
+    if checkpoint:
+        verify_student_identity(checkpoint.get("identity"), identity, label="Resume")
     if checkpoint and checkpoint.get("validation_protocol", {**validation_protocol, "scope": "observed_rows"}) != validation_protocol:
         raise ValueError("Resume validation protocol changed; use a fresh output directory")
     if checkpoint and checkpoint.get("student_settings") != config.student:
@@ -1106,7 +1333,7 @@ def _run_metric(config):
                             "protocol": validation_protocol, **direct_report,
                         })
                         logger.log({"selection_score": selection_score, "step": step})
-                    if validation_protocol["selection"] == "teacher_rollout_metric":
+                    if validation_protocol["selection"] in ("teacher_rollout_metric", "student_ode_rollout_metric"):
                         from flow2pc.distill.rollout_validation import validate_rollout
                         selection_score, per_time = validate_rollout(
                             student, data, validation_protocol, device, batch)
@@ -1161,8 +1388,7 @@ def _run_metric(config):
         if config.evaluation.get("enabled", True):
             selected_path = output / "checkpoints/best.pt"
             selected = torch.load(selected_path, map_location="cpu", weights_only=False)
-            if selected["identity"] != identity:
-                raise ValueError("Selected student has a different teacher/data identity")
+            verify_student_identity(selected.get("identity"), identity, label="Selected student")
             student.load_state_dict(selected["state_dict"], strict=True)
             if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
                 from flow2pc.distill.mfm_mmfm_direct_sampling import compare_full
@@ -1173,13 +1399,14 @@ def _run_metric(config):
                 metric = "w2" if validation_protocol["selection"] == "direct_w2" else "w1"
                 logger.log({f"eval/direct_pc_{metric}": report["student_direct"][f"mean_{metric}"],
                             f"eval/direct_pc_{metric}_std": report["student_direct"][f"std_{metric}"],
-                            f"eval/teacher_ode_{metric}": report["teacher"][metric],
-                            "eval/student_minus_teacher": report["student_minus_teacher"]})
+                            **({f"eval/teacher_ode_{metric}": report["teacher"][metric],
+                                "eval/student_minus_teacher": report["student_minus_teacher"]}
+                               if metric in report["teacher"] else {})})
             else:
                 report = evaluate(student, teacher, data, config.evaluation, device, output)
                 report["protocol"]["student_selection"] = validation_protocol["selection"]
             report["selection_protocol"] = validation_protocol
-            if validation_protocol["selection"] == "teacher_rollout_metric":
+            if validation_protocol["selection"] in ("teacher_rollout_metric", "student_ode_rollout_metric"):
                 from flow2pc.distill.rollout_validation import validate_rollout
                 student_score, student_points = validate_rollout(student, data, validation_protocol, device, batch)
                 teacher_score, teacher_points = validate_rollout(teacher, data, validation_protocol, device, batch)

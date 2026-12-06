@@ -84,7 +84,7 @@ def resolve_config(raw, *, base):
         from flow2pc.utils.metric_config import prepare
 
         return prepare(raw)
-    config = expand(copy.deepcopy(raw))
+    config = raw
     mapping(
         config,
         "config",

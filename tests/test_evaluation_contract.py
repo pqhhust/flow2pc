@@ -145,3 +145,112 @@ def test_whitened_single_cell_evaluation_accepts_empty_heldout_splits(
     assert result["checkpoint_step"] == 7
     for filename in ("metrics.json", "media.json", "comparison_marginals.png"):
         assert (output / filename).is_file()
+
+def test_main_result_phase1_recipes_use_requested_full_population_protocols(tmp_path):
+    import json
+
+    from scripts.mmfm import distill_main_results as mmfm
+
+    teacher_run = tmp_path / "teacher"
+    teacher_run.mkdir()
+    (teacher_run / "resolved_config.json").write_text(json.dumps({
+        "evaluation": {"samples": 128, "source_split": "validation",
+                       "reference_split": "validation", "metric_space": "dataset"}}))
+    for profile in ("gom", "beijing", "cell_tracking", "st", "lidar"):
+        record = {"profile": profile, "run": str(teacher_run), "seed": 42,
+                  "checkpoint": str(teacher_run / "best.pt"),
+                  "checkpoint_sha256": "a" * 64, "dataset": "mfm_snapshots",
+                  "data_root": str(tmp_path / "data")}
+        evaluation = mmfm.make_config(record, tmp_path / profile, wandb_mode="disabled")["evaluation"]
+        assert (evaluation["samples"], evaluation["source_split"],
+                evaluation["reference_split"]) == (0, "all", "all")
+        if profile in ("gom", "beijing"):
+            assert evaluation["transport_w2_population_policy"] == "full"
+        if profile == "st":
+            assert (evaluation["metric_space"], evaluation["solver"],
+                    evaluation["ode_substeps"], evaluation["rollout_origin"]) == (
+                    "raw", "rk4_global", 100, "earliest")
+
+    mfm_record = {"kind": "snapshot", "profile": "arch", "seed": 42,
+                  "flow": str(tmp_path / "flow.pt"),
+                  "geopath": str(tmp_path / "geopath.pt"), "data_root": str(tmp_path / "data")}
+    arch = mmfm._launcher.make_config(mfm_record, tmp_path, tmp_path / "arch",
+                                     wandb_mode="disabled")["evaluation"]
+    assert (arch["samples"], arch["source_split"], arch["reference_split"],
+            arch["metric_space"], arch["solver"], arch["ode_substeps"]) == (
+            0, "all", "all", "raw", "euler_fixed", 100)
+
+
+def test_phase1_teacher_settings_match_student_script_overrides():
+    from flow2pc.evaluation.pretrain_phase1 import pretrain_settings_for, settings_for
+    from scripts.reevaluate_phase1 import settings_for as student_settings
+
+    saved = {"samples": 128, "time_indices": [1], "source_split": "validation",
+             "reference_split": "validation", "metric_space": "dataset"}
+    for method, profile in (("mmfm", "gom"), ("mmfm", "beijing"),
+                            ("mmfm", "st"), ("mmfm", "cell_tracking"),
+                            ("mfm", "arch"), ("mfm", "cite5")):
+        teacher = settings_for(method, profile, saved)
+        assert teacher == student_settings(method, profile, saved)
+        assert (teacher["samples"], teacher["source_split"], teacher["reference_split"]) == (0, "all", "all")
+        assert "time_indices" not in teacher
+    assert settings_for("mmfm", "gom", saved)["transport_w2_population_policy"] == "full"
+    assert (settings_for("mmfm", "gom", saved)["solver"],
+            settings_for("mmfm", "gom", saved)["ode_substeps"]) == ("euler_fixed", 100)
+    assert settings_for("mmfm", "st", saved)["solver"] == "rk4_global"
+    assert settings_for("mfm", "arch", saved)["solver"] == "euler_fixed"
+    assert pretrain_settings_for("mmfm", "cell_tracking", {"seed": 1234, "solver": "rk4"}) == (
+        student_settings("mmfm", "cell_tracking", {"seed": 2026, "batch_size": 128,
+                                                     "metric_space": "dataset", "solver": "euler_fixed",
+                                                     "ode_substeps": 100, "rollout_origin": "earliest"}))
+    assert pretrain_settings_for("mfm", "cite5", {}, native=True)["metric_space"] == "teacher"
+    assert pretrain_settings_for("mfm", "st", {})["solver"] == "rk4_global"
+
+
+def test_teacher_phase1_uses_shared_ode_evaluator_without_student(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from flow2pc.evaluation import metric_flow, pretrain_phase1
+    from flow2pc.pretrain.models.mmfm import adapter
+
+    checkpoint = tmp_path / "checkpoints/best.pt"
+    checkpoint.parent.mkdir()
+    checkpoint.write_bytes(b"checkpoint")
+    data = SimpleNamespace(source_info={"profile": "gom"})
+    teacher = SimpleNamespace(metadata={"dataset_profile": {"profile": "gom"},
+                                        "dataset_identity": {"id": "bound"}})
+    monkeypatch.setattr(adapter, "load_teacher", lambda options, device: teacher)
+    monkeypatch.setattr(adapter, "load_teacher_data", lambda loaded: data)
+    captured = {}
+
+    def evaluate(student, loaded, loaded_data, settings, device, destination):
+        captured.update(student=student, teacher=loaded, data=loaded_data,
+                        settings=settings, destination=destination)
+        return {"protocol": {"settings": settings}, "by_time": {}}
+
+    monkeypatch.setattr(metric_flow, "evaluate", evaluate)
+    report = pretrain_phase1.evaluate_teacher("mmfm", checkpoint, tmp_path / "new-eval",
+                                              saved_settings={"samples": 128}, device="cpu")
+    assert captured["student"] is None
+    assert captured["teacher"] is teacher and captured["data"] is data
+    assert captured["settings"]["samples"] == 0
+    assert captured["settings"]["transport_w2_population_policy"] == "full"
+    assert report["checkpoint_sha256"] and report["evaluation_protocol"] == "phase1_full_population_v1"
+
+
+def test_pretrain_reevaluation_has_separate_teacher_inventory(monkeypatch, tmp_path):
+    import json
+
+    from scripts import reevaluate_pretrain
+
+    run = tmp_path / "mmfm/main results/gom"
+    (run / "checkpoints").mkdir(parents=True)
+    (run / "checkpoints/best.pt").write_bytes(b"teacher")
+    (run / "status.json").write_text(json.dumps({"status": "complete"}))
+    (run / "resolved_config.json").write_text(json.dumps({"evaluation": {"seed": 1234}}))
+    monkeypatch.setattr(reevaluate_pretrain, "PRETRAIN", tmp_path)
+    records = reevaluate_pretrain.inventory()
+    assert len(records) == 1
+    assert records[0]["role"] == "teacher"
+    assert records[0]["status"] == "ready"
+    assert records[0]["settings"]["seed"] == 2026

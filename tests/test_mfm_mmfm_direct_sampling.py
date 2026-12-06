@@ -1,6 +1,7 @@
 """Pilot contracts; do not execute without an explicit test request."""
 
 import copy
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -248,4 +249,54 @@ def test_runner_uses_direct_selection_and_preserves_best_on_resume(tmp_path, mon
     retained = torch.load(tmp_path / "checkpoints/best.pt", weights_only=False)
     assert retained["step"] == 2 and retained["best_validation_loss"] == 3.
 
+
+def test_pinned_teacher_scores_are_reused_without_rollout(tmp_path):
+    path = tmp_path / "evaluation.json"
+    path.write_text(json.dumps({"by_time": {"1": {"teacher_ode_emd": 0.25},
+                                             "2": {"teacher_ode_emd": 0.75}}}))
+    from flow2pc.utils.checkpoint import sha256
+    evaluation = {"phase1_teacher_report": str(path),
+                  "phase1_teacher_report_sha256": sha256(path)}
+    protocol = {"selection": "direct_w1", "time_indices": [1, 2]}
+    result = direct._phase1_baseline(evaluation, protocol)
+    assert result["w1"] == pytest.approx(0.5)
+    assert result["per_time_w1"] == {"1": 0.25, "2": 0.75}
+    path.write_text("{}")
+    with pytest.raises(ValueError, match="changed"):
+        direct._phase1_baseline(evaluation, protocol)
+
+
+
+@pytest.mark.parametrize("method", ["mfm", "mmfm"])
+def test_cite_direct_uses_temporal_holdout_without_training_rows(method):
+    data = dataset()
+    data.source_info["profile"] = "cite5"
+    teacher = SimpleNamespace(metadata=(
+        {"method": "mmfm"} if method == "mmfm"
+        else {"native_single_cell_provenance": {"family": "cite"}}))
+    selected = direct.validation_protocol(
+        data, teacher, {"seed": 42, "direct_validation_samples": 5,
+                        "selection_metric": "direct_w1"},
+        {"metric_space": "teacher", "solver": "euler_fixed", "ode_substeps": 100,
+         "batch_size": 3})
+    assert selected["profile"] == "cite5"
+    assert selected["time_indices"] == [1]
+    assert selected["source_index"] == 0
+    assert len(data.train_marginals[1]) == 0
+
+
+
+@pytest.mark.parametrize("method", ["mfm", "mmfm"])
+def test_cell_tracking_direct_protocol_uses_five_validation_frames(method):
+    frames = [torch.zeros(4, 2) for _ in range(115)]
+    data = SimpleNamespace(dim=2, source_info={"profile": "cell_tracking"},
+        normalization={}, times=torch.linspace(0, 1, 115), marginals=frames,
+        validation_marginals=frames, observed_indices=list(range(115)), heldout_indices=[])
+    teacher = SimpleNamespace(metadata=({"method": "mmfm"} if method == "mmfm"
+                                    else {"format": "mfm_snapshots_v1"}))
+    selected = direct.validation_protocol(data, teacher,
+        {"selection_metric": "direct_w1", "direct_validation_samples": 4},
+        {"metric_space": "dataset", "batch_size": 4})
+    assert selected["time_indices"] == [24, 49, 74, 99, 114]
+    assert selected["population_split"] == "validation"
 

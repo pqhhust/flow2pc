@@ -282,14 +282,16 @@ def load_teacher(config, device):
         if payload.get("binding") != binding or payload.get("role") != role:
             raise ValueError("MFM flow/geopath pair binding mismatch")
         payloads[role] = payload
+    from flow2pc.utils.checkpoint import verify_source_provenance
+
     source = path(config.get("repo_path", str(MFM_PRETRAIN_ROOT)))
-    if source_identity(source) != binding["source"]:
-        raise ValueError("MFM source differs from the trained checkpoint")
+    source_audit = verify_source_provenance(binding["source"], source_identity(source), "MFM source")
     args = binding["args"]
     flow = network_from_checkpoint(payloads["flow"], args, repo_path=source).to(device)
     geo = network_from_checkpoint(payloads["geopath"], args, geopath=True, repo_path=source).to(device)
     model = MetricVelocity(flow, (args["dim"],)).eval().requires_grad_(False)
     metadata = {**binding, "repo_path": str(source), "sample_shape": [args["dim"]],
-                "flow_sha256": fingerprint(flow_path), "geopath_sha256": fingerprint(geo_path)}
+                "flow_sha256": fingerprint(flow_path), "geopath_sha256": fingerprint(geo_path),
+                "source_provenance_audit": source_audit}
     return LoadedTeacher(model, metadata, path_sampler=MetricPathSampler(
         geo, sigma=args["sigma"], ot_method=args["optimal_transport_method"]))

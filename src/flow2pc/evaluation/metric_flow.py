@@ -381,10 +381,10 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
                     if name == "teacher_ode" and teacher_cache is not None:
                         distances = teacher_cache.distances(
                             teacher, real, predictions[name], transport,
-                            lambda: _distances(real, predictions[name], transport),
+                            lambda: _distances(real, predictions[name], transport, w2_policy),
                         )
                     else:
-                        distances = _distances(real, predictions[name], transport)
+                        distances = _distances(real, predictions[name], transport, w2_policy)
                     row.update({name + "_" + key: value for key, value in distances.items()})
                 if "teacher_ode" in predictions and "student_ode" in predictions:
                     difference = predictions["student_ode"] - predictions["teacher_ode"]
@@ -487,32 +487,24 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
 
 
 def _decode_images(paths, direct_final, data, settings, device, output):
-    """Preserve the existing optional AFHQ decoder, in teacher coordinates."""
-    if tuple(data.sample_shape) != (4, 16, 16):
-        raise ValueError("decode_images is only supported for AFHQ")
-    from torchvision.utils import save_image
-    from flow2pc.evaluation.afhq import AFHQDecoder
-
-    decoder = AFHQDecoder(path=settings.get("vae_path", "checkpoints/metric_flow/vae"),
-                          device=device)
-    values = {name: path[-1] for name, path in paths.items()}
-    if direct_final is not None:
-        values["direct_pc"] = direct_final
-    media_path = output / "media.json"
-    media = json.loads(media_path.read_text()) if media_path.is_file() else {}
-    for name, latent in values.items():
-        path = output / f"{name}_decoded.png"
-        save_image(decoder(latent[:16].to(device)), path, nrow=4)
-        media[name + "_decoded"] = str(path.resolve())
-    atomic_json(media_path, media)
+    """Fail clearly when retired AFHQ image decoding is requested."""
+    raise ValueError(
+        "AFHQ image decoding has been retired; flow2pc.evaluation.afhq is no longer available"
+    )
 
 
-def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, device="cpu", role="student"):
+def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, device="cpu",
+                        role="student", runtime_audit=False):
     if role == "teacher":
         return evaluate_teacher_checkpoint(checkpoint_path, output_dir=output_dir, device=device, settings=settings)
     if role != "student":
         raise ValueError(f"Unknown evaluation role: {role!r}")
-    from flow2pc.distill.runner import _identity, load_resources
+    from flow2pc.distill.runner import (
+        _identity,
+        load_reevaluation_resources,
+        load_resources,
+        verify_student_identity,
+    )
     from flow2pc.distill.student import build_student_from_config
     from flow2pc.utils.experiment import ExperimentConfig
     from flow2pc.utils.mfm_mmfm_config import checkpoint_training_config, validate_config
@@ -523,9 +515,18 @@ def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, devi
     config = ExperimentConfig(**checkpoint_training_config(checkpoint))
     validate_config(config)
     device = torch.device(device)
-    teacher, data = load_resources(config, device)
-    if checkpoint["identity"] != _identity(teacher, data):
-        raise ValueError("Teacher/data identity differs from the student checkpoint")
+    if runtime_audit:
+        if config.training.get("objective", "velocity_mse") != "velocity_mse":
+            raise ValueError("Runtime-audited reevaluation is limited to Phase-1 velocity-MSE checkpoints")
+        if checkpoint.get("best_step", checkpoint["step"]) != checkpoint["step"]:
+            raise ValueError("Phase-1 reevaluation requires the selected best checkpoint")
+        teacher, data, audit = load_reevaluation_resources(config, device, checkpoint["identity"])
+    else:
+        teacher, data = load_resources(config, device)
+        identity_audit = verify_student_identity(
+            checkpoint.get("identity"), _identity(teacher, data), label="Student checkpoint",
+        )
+        audit = identity_audit if identity_audit["status"] != "matched" else None
     student = build_student_from_config(checkpoint["model_config"]).to(device)
     student.load_state_dict(checkpoint["state_dict"], strict=True)
     destination = Path(output_dir) if output_dir is not None else checkpoint_path.resolve().parents[1] / "reevaluation"
@@ -545,6 +546,11 @@ def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, devi
     else:
         report = evaluate(student, teacher, data, {**config.evaluation, **(settings or {})}, device, destination)
     report.update(checkpoint_step=checkpoint["step"], checkpoint=str(checkpoint_path.resolve()))
+    if audit is not None:
+        from flow2pc.utils.checkpoint import sha256
+
+        report["checkpoint_sha256"] = sha256(checkpoint_path)
+        report["reevaluation_runtime_audit"] = audit
     atomic_json(destination / "evaluation.json", report)
     return report
 
@@ -753,7 +759,7 @@ def _evaluate_mmfm_lidar(teacher, data, settings, device, destination):
 @torch.no_grad()
 def _evaluate_mmfm_cell_tracking(teacher, data, settings, device, destination):
     """Match the MFM snapshot validation rollout and microscopy overlay."""
-    from flow2pc.pretrain.models.mfm.test_emd import _cell_tracking_plot
+    from flow2pc.evaluation.mfm_test_emd import _cell_tracking_plot
 
     if len(data.times) != 115 or data.heldout_indices:
         raise ValueError("Cell tracking requires 115 observed frames and no time holdouts")
@@ -857,7 +863,7 @@ def _evaluate_mmfm_cite(teacher, data, settings, device):
 
 @torch.no_grad()
 def _evaluate_mmfm_beijing(teacher, data, settings, device, destination):
-    from flow2pc.evaluation.beijing import evaluate_population
+    from flow2pc.evaluation.mfm_datasets import evaluate_population
     from flow2pc.evaluation.figures import save_figures
 
     class Teacher(torch.nn.Module):
@@ -1009,7 +1015,7 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Evaluate an MFM/MMFM-distilled PC; optional shared AFHQ VAE decode"
+        description="Evaluate an MFM/MMFM-distilled PC"
     )
     parser.add_argument("--student-checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path)

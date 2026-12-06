@@ -58,7 +58,7 @@ def _mfm_validation_protocol(data, teacher, *, cell_tracking_full_mask=False):
     if profile not in ("gom", "beijing", "knot", "cell_tracking", "st"):
         raise ValueError(f"No verified scalar MFM validation protocol for {profile}; provide a reviewed protocol")
     if profile == "cell_tracking" and cell_tracking_full_mask:
-        from flow2pc.evaluation.mfm_cell_tracking import FRAMES
+        from flow2pc.evaluation.mfm_datasets import FRAMES
 
         model_times = teacher.metadata.get("model_times")
         if data.heldout_indices or len(data.marginals) != 115 or not isinstance(model_times, list) or len(model_times) != 115:
@@ -97,7 +97,7 @@ def _validate_mfm_rollout(student, data, protocol, device, batch_size):
     """Match the saved validation-row rollout, with full unequal populations."""
     indices = protocol["time_indices"]
     if protocol.get("source") == "full_initial_mask":
-        from flow2pc.evaluation.mfm_cell_tracking import FRAMES, evaluate_populations
+        from flow2pc.evaluation.mfm_datasets import FRAMES, evaluate_populations
 
         if (protocol["frame_indices"] != list(FRAMES) or indices != list(FRAMES[1:])
                 or protocol["steps_per_interval"] != 100 or protocol["batch_size"] != 512):
@@ -221,7 +221,7 @@ def _mmfm_validation_protocol(data, teacher, evaluation):
 def _validate_mmfm_rollout(model, data, protocol, device, batch_size):
     kind = protocol["kind"]
     if kind == "beijing_w2":
-        from flow2pc.evaluation.beijing import evaluate_population
+        from flow2pc.evaluation.mfm_datasets import evaluate_population
 
         class ODEModel(torch.nn.Module):
             def __init__(self, wrapped):

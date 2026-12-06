@@ -9,7 +9,8 @@ from flow2pc.data.metric_profiles import dataset_identity
 from flow2pc.data.metric_registry import load_dataset
 from flow2pc.utils.mfm_source import mmfm_provenance as provenance
 from flow2pc.utils.mfm_source import source_module
-from flow2pc.utils.checkpoint import sha256
+from flow2pc.utils.paths import MMFM_ROOT
+from flow2pc.utils.checkpoint import sha256, verify_source_provenance
 
 
 def build_model(config, source_root):
@@ -65,13 +66,18 @@ def load_teacher(options, device="cpu"):
     metadata = dict(checkpoint["metadata"])
     if options.get("dataset", metadata["dataset_config"]["name"]) != metadata["dataset_config"]["name"]:
         raise ValueError("MMFM checkpoint dataset differs from requested dataset")
-    source_root = str(options.get("source_root", metadata["source_root"]))
-    if provenance(source_root)["sha256"] != metadata["source_provenance"]["sha256"]:
-        raise ValueError("MMFM source files differ from checkpoint provenance")
+    explicit_root = options.get("source_root")
+    source_root = str(Path(explicit_root).resolve()) if explicit_root is not None else str(MMFM_ROOT.resolve())
+    source_audit = verify_source_provenance(
+        metadata["source_provenance"]["sha256"],
+        provenance(source_root)["sha256"],
+        "MMFM source files",
+    )
     model = build_model(metadata["model_config"], source_root).to(device)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     model.eval().requires_grad_(False)
     metadata["flow_sha256"] = sha256(path)
+    metadata["source_provenance_audit"] = source_audit
     return LoadedMMFM(model, metadata, source_root)
 
 

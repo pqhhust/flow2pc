@@ -14,7 +14,7 @@ from flow2pc.pretrain.models.alicfm.query_policy import resolve_sampler
 from flow2pc.utils.checkpoint import restore_best_checkpoint
 from flow2pc.utils.experiment import ExperimentConfig
 from flow2pc.utils.experiment_protocols import validation_scope
-from flow2pc.utils.mfm_config import validate_resume_training
+from flow2pc.utils.mfm_mmfm_config import validate_resume_training
 from flow2pc.utils.tracking import metric_logger_config
 
 
