@@ -1,0 +1,107 @@
+{
+  "source_summary": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/summary.csv",
+  "selection": "Top five completed 20k configurations per dataset by held-out direct-PC W1; retrospective; frozen snapshot",
+  "training": "Fresh students; velocity MSE plus initial-time NLL only",
+  "recipes": [
+    {
+      "dataset": "st",
+      "rank": 1,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank01/alicfm_st_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll1-lr0.003-h128-f32-n20000-s0-5a2dd132a56d",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll1-lr0.003-h128-f32-n20000-s0-5a2dd132a56d/checkpoints/best.pt",
+      "source_best_step": 17000,
+      "source_direct_pc_W1": 103.99410904953521,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "st",
+      "rank": 2,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank02/alicfm_st_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.3-lr0.005-h256-f16-n20000-s0-73e86105c737",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.3-lr0.005-h256-f16-n20000-s0-73e86105c737/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 105.0078586786094,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "st",
+      "rank": 3,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank03/alicfm_st_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.1-lr0.001-h256-f64-n20000-s0-2a280c2ae9ce",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.1-lr0.001-h256-f64-n20000-s0-2a280c2ae9ce/checkpoints/best.pt",
+      "source_best_step": 14000,
+      "source_direct_pc_W1": 106.73660860734488,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "st",
+      "rank": 4,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank04/alicfm_st_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.3-lr0.003-h256-f32-n20000-s0-2c10aecda5f3",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll0.3-lr0.003-h256-f32-n20000-s0-2c10aecda5f3/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 107.39617661321016,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "st",
+      "rank": 5,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank05/alicfm_st_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll3-lr0.002-h256-f128-n20000-s0-5f0aa6ebafdc",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/st/st-alicfm-hclt-source-nll3-lr0.002-h256-f128-n20000-s0-5f0aa6ebafdc/checkpoints/best.pt",
+      "source_best_step": 16000,
+      "source_direct_pc_W1": 107.6971814083472,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "cite100",
+      "rank": 1,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank01/alicfm_cite100_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll0.3-lr0.001-h128-f32-n20000-s0-de20a6f822db",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll0.3-lr0.001-h128-f32-n20000-s0-de20a6f822db/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 53.4329170557294,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "cite100",
+      "rank": 2,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank02/alicfm_cite100_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.002-h128-f32-n20000-s0-f08da493a597",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.002-h128-f32-n20000-s0-f08da493a597/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 53.676741357466284,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "cite100",
+      "rank": 3,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank03/alicfm_cite100_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.0003-h256-f64-n20000-s0-aef05b86a860",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.0003-h256-f64-n20000-s0-aef05b86a860/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 54.80142131870815,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "cite100",
+      "rank": 4,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank04/alicfm_cite100_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.003-h256-f32-n20000-s0-8ce8501cae31",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll1-lr0.003-h256-f32-n20000-s0-8ce8501cae31/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 54.900600326106655,
+      "source_steps": 20000
+    },
+    {
+      "dataset": "cite100",
+      "rank": 5,
+      "config": "configs/distill/alicfm/source_anchor/short_budget/rank05/alicfm_cite100_hclt.yaml",
+      "source_run": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll0.1-lr0.0001-h128-f128-n20000-s0-7dc0fb479735",
+      "source_checkpoint": "/data/lthung/flow2pc/distill/alicfm-initial-nll-intensive-v1/alicfm/cite100/cite100-alicfm-hclt-source-nll0.1-lr0.0001-h128-f128-n20000-s0-7dc0fb479735/checkpoints/best.pt",
+      "source_best_step": 20000,
+      "source_direct_pc_W1": 55.03996996136049,
+      "source_steps": 20000
+    }
+  ]
+}

@@ -71,6 +71,8 @@ def scientific_config(config):
     result.pop("output", None)
     result["distillation"].pop("device", None)
     result["distillation"].pop("resume", None)
+    # Optional final diagnostics do not change training or checkpoint identity.
+    result.get("evaluation", {}).pop("direct_pc_only", None)
     return result
 
 
@@ -200,6 +202,8 @@ def inspect_run(run, retry_incomplete=False):
             and (run.output / "checkpoints/best.pt").is_file()
             and read_json(run.output / "eval/metrics.json").get("checkpoint_step") == selected
             and run.metrics.get("checkpoint_step") == selected
+            and (run.config.get("evaluation", {}).get("direct_pc_only", False)
+                 or run.metrics.get("evaluation_mode") != "direct_pc_only")
             and bool(media) and all(Path(p).is_file() for p in media.values())
         )
         if complete:

@@ -139,13 +139,13 @@ def combined_candidate(candidate, name="combined", *, weight=1.5):
     folder = candidate(name, 3., validation_score=.05 - weight * .4)
     path = folder / "manifest.json"
     manifest = json.loads(path.read_text())
-    manifest["settings"].update(checkpoint_selection="validation_objective", observed_nll_weight=weight)
-    manifest["observed_density_protocol"] = {"time_indices": [0, 2], "validation_split": "val"}
+    manifest["settings"].update(checkpoint_selection="validation_objective", source_nll_weight=weight)
+    manifest["source_density_protocol"] = {"time_index": 0, "model_time": 0., "validation_split": "val"}
     path.write_text(json.dumps(manifest))
     path = folder / "status.json"
     state = json.loads(path.read_text())
-    state.update(checkpoint_selection="validation_objective", observed_nll_weight=weight,
-                 best_velocity_selection_score=.05, best_observed_nll_per_dimension=-.4)
+    state.update(checkpoint_selection="validation_objective", source_nll_weight=weight,
+                 best_velocity_selection_score=.05, best_source_nll_per_dimension=-.4)
     path.write_text(json.dumps(state))
     return folder
 
@@ -188,4 +188,48 @@ def test_combined_scores_with_different_weights_are_not_ranked(experiment):
     combined_candidate(candidate, "weight2", weight=2.)
     config["selection"]["metric"] = "validation_objective"
     with pytest.raises(ValueError, match="protocols/units differ"):
+        select_student(config)
+
+
+@pytest.mark.parametrize("metric,teacher_metric", [
+    ("direct_pc_emd_heldout", "teacher_ode_emd_heldout"),
+    ("direct_pc_emd_mean", "teacher_ode_emd_mean"),
+    ("direct_pc_w2_heldout", "teacher_ode_w2_heldout"),
+    ("direct_pc_w2_mean", "teacher_ode_w2_mean"),
+])
+def test_direct_selection_uses_requested_distance_and_records_initial_nll_checkpoint(experiment, metric, teacher_metric):
+    config, candidate = experiment
+    first = candidate("ode-winner", 1.)
+    chosen = candidate("pc-winner", 3.)
+    for folder, distance in ((first, 5.), (chosen, 2.)):
+        path = folder / "eval/population/evaluation.json"
+        report = json.loads(path.read_text())
+        report.update({metric: distance, teacher_metric: 1.5})
+        path.write_text(json.dumps(report))
+        path = folder / "manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["settings"].update(checkpoint_selection="validation_objective", source_nll_weight=1.)
+        path.write_text(json.dumps(manifest))
+        path = folder / "status.json"
+        state = json.loads(path.read_text())
+        state.update(checkpoint_selection="validation_objective", best_selection_score=-.4)
+        path.write_text(json.dumps(state))
+    config["selection"]["metric"] = metric
+    selected = select_student(config)
+    assert selected["checkpoint"] == str(chosen / "checkpoints/best.pt")
+    assert selected["score"] == 2.
+    assert selected["teacher_emd"] == 1.5
+    assert selected["teacher_reference_metric"] == teacher_metric
+    assert "direct-PC" in selected["across_runs_selection"]
+    assert "initial NLL" in selected["within_run_selection"]
+
+
+def test_hash_pinned_student_cannot_be_silently_replaced(experiment):
+    config, candidate = experiment
+    folder = candidate("pinned", 1.)
+    path = folder / "checkpoints/best.pt"
+    config["selection"].update(pinned_checkpoint=str(path), pinned_checkpoint_sha256=digest(path))
+    assert select_student(config)["checkpoint"] == str(path)
+    path.write_bytes(b"different weights")
+    with pytest.raises(ValueError, match="SHA256 changed"):
         select_student(config)

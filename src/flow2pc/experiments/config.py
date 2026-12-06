@@ -27,18 +27,26 @@ def resolve(raw, base):
             teacher[key] = resolve_path(teacher[key], base, f"teacher.{key}")
     if teacher["name"] != "alicfm" and "legacy_metadata" in teacher:
         raise ValueError("Only ALI-CFM supports explicit historical metadata")
-    selection = mapping(raw["selection"], "selection", {"student_roots", "metric", "pinned_checkpoint"}, {"student_roots"})
+    selection = mapping(raw["selection"], "selection", {
+        "student_roots", "metric", "pinned_checkpoint", "pinned_checkpoint_sha256",
+    }, {"student_roots"})
     roots = selection["student_roots"]
     if not isinstance(roots, list) or not roots:
         raise ValueError("selection.student_roots must be a nonempty list")
     selection["student_roots"] = [resolve_path(p, base, "student_roots") for p in roots]
     if "pinned_checkpoint" in selection:
         selection["pinned_checkpoint"] = resolve_path(selection["pinned_checkpoint"], base, "selection.pinned_checkpoint")
+    if "pinned_checkpoint_sha256" in selection:
+        checksum = selection["pinned_checkpoint_sha256"]
+        if ("pinned_checkpoint" not in selection or not isinstance(checksum, str)
+                or len(checksum) != 64 or any(c not in "0123456789abcdef" for c in checksum)):
+            raise ValueError("pinned_checkpoint_sha256 requires a pinned checkpoint and its lowercase SHA256")
     if selection.setdefault("metric", "auto") not in (
         "auto", "student_ode_emd_heldout", "student_ode_emd_mean", "validation_selection_score",
         "validation_objective",
+        "direct_pc_emd_heldout", "direct_pc_emd_mean", "direct_pc_w2_heldout", "direct_pc_w2_mean",
     ):
-        raise ValueError("Select by saved validation_selection_score, validation_objective or student ODE W1 EMD")
+        raise ValueError("Select by a saved validation score, student ODE W1, or direct-PC W1/W2")
     raw.setdefault("device", "cpu")
     if not isinstance(raw["device"], str):
         raise ValueError("device must be a device string")

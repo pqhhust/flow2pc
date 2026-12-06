@@ -1,0 +1,42 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_1
+dataset: knot
+teacher:
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/knot/checkpoints/last.pt
+  name: alicfm
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/student-sweep-100/alicfm/knot/knot-alicfm-hclt-h128-f128-lr0.003-b64-n20000-s0-4207d29b6d6a
+  pinned_checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/knot/knot-alicfm-hclt-h128-f128-lr0.003-b64-n20000-s0-4207d29b6d6a/checkpoints/best.pt
+  pinned_checkpoint_sha256: 8a7f4490dba370aa865d2f9d21fa5790c8978152a49d7db09a0ab2af223387d6
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  - 1
+  - 2
+  bank_sizes:
+  - 5000
+  - 10000
+  source_split: analytic_knot
+  reference_split: analytic_knot
+  analytic_seed: 20261113
+  max_test_samples: 10000
+  bandwidth_scale: model_std
+  hdr_representation: auto
+  batch_size: 32
+logging:
+  project: flow2pc
+  mode: online
+  name: knot-alicfm-e3_1-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_1/alicfm/knot

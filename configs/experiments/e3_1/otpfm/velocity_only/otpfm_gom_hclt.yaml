@@ -1,0 +1,55 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_1
+dataset: gom
+teacher:
+  name: otpfm
+  checkpoint: /data/lthung/flow2pc/otp-fm/migration-check-offline-v2/migrated/gom/W2/seed42/checkpoints/best.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/otpfm/gom_w2/hclt-teacher-s0
+  pinned_checkpoint: /data/lthung/flow2pc/distill/otpfm/gom_w2/hclt-teacher-s0/checkpoints/best.pt
+  pinned_checkpoint_sha256: d9beedf592919893671b3ec129967b027dea958dad8f6b431bf433cd3b865e71
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  - 3
+  - 5
+  - 7
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 2048
+  tune_samples: 512
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 20000
+  hdr_representation: full
+  bandwidth_scale: model_std
+  bandwidth_multipliers:
+  - 0.25
+  - 0.5
+  - 1.0
+  - 2.0
+  - 4.0
+logging:
+  project: flow2pc
+  mode: online
+  name: gom-otpfm-e3_1-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_1/otpfm/gom

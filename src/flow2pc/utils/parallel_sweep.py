@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from collections import deque
 from pathlib import Path
 
@@ -122,6 +123,9 @@ class ParallelSweep:
                     inventory = self.inventory()
                 except RuntimeError as error:
                     print(f"GPU query failed; keeping workers and retrying: {error}", flush=True)
+                    if time.monotonic() >= next_report:
+                        self.write_report("waiting_for_gpu_monitor")
+                        next_report = time.monotonic() + 30
                     time.sleep(5)
                     continue
                 free = {device: inventory[device]["free"] for device in devices}
@@ -178,7 +182,7 @@ def _budget_json(path, value):
 
 
 class BudgetedSweep(ParallelSweep):
-    """Optional shared GPU-7 admission lock, allocator limits and VRAM guard."""
+    """Optional shared GPU-1 admission lock, allocator limits and VRAM guard."""
 
     def environment(self, device):
         env = super().environment(device)
@@ -187,7 +191,9 @@ class BudgetedSweep(ParallelSweep):
             from flow2pc.utils.gpu_budget import worker_allocation_bytes
 
             env.update(
-                FLOW2PC_CUDA_MEMORY_LIMIT_BYTES=str(worker_allocation_bytes(budget, self.args.workers_per_gpu)),
+                FLOW2PC_CUDA_MEMORY_LIMIT_BYTES=str(
+                    10**9 if getattr(self.args, "share_gpu_budget", False)
+                    else worker_allocation_bytes(budget, self.args.workers_per_gpu)),
                 FLOW2PC_CUDA_TOTAL_BUDGET_BYTES=str(int(budget * 10**9)),
                 FLOW2PC_BUDGET_GPU_UUID=device["uuid"],
             )
@@ -197,39 +203,75 @@ class BudgetedSweep(ParallelSweep):
         budget = getattr(self.args, "gpu_memory_budget_gb", None)
         if budget is None:
             return super().run(devices, lock)
-        if devices != ["7"]:
-            raise ValueError("Budgeted runs are restricted to physical GPU 7")
-        from flow2pc.utils.gpu_budget import process_memory_bytes
+        from flow2pc.utils.gpu_budget import PHYSICAL_GPU, process_memory_bytes
 
-        # One budgeted controller at a time, even with different output roots.
-        with Path(f"/tmp/flow2pc-gpu7-budget-{os.getuid()}.lock").open("a") as gpu_lock:
-            try:
-                fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as error:
-                raise ValueError("Another GPU-7 budgeted controller or its workers is active") from error
+        if devices != [str(PHYSICAL_GPU)]:
+            raise ValueError(f"Budgeted runs are restricted to physical GPU {PHYSICAL_GPU}")
+
+        sharing = getattr(self.args, "share_gpu_budget", False)
+        if sharing and (budget != 16 or self.args.workers_per_gpu > 4 or self.args.max_parallel > 4):
+            raise ValueError("Companion queue requires a shared 16 GB budget and at most four workers")
+        lock_path = Path(f"/tmp/flow2pc-gpu{PHYSICAL_GPU}-budget-{os.getuid()}.lock")
+        companion_path = lock_path.with_suffix(".companion.lock")
+        with ExitStack() as stack:
+            gpu_lock = stack.enter_context(lock_path.open("a"))
+            companion = None
+            if sharing:
+                companion = stack.enter_context(companion_path.open("a"))
+                try:
+                    fcntl.flock(companion, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError("Another companion GPU-budget queue or its workers is active") from error
+
+            def claim_primary_lock():
+                try:
+                    fcntl.flock(gpu_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    if not sharing:
+                        raise ValueError(f"Another GPU-{PHYSICAL_GPU} budgeted controller or its workers is active") from error
+
+            claim_primary_lock()
+            if not sharing:
+                # If a companion outlives the old primary, reject a third queue.
+                with companion_path.open("a") as probe:
+                    try:
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as error:
+                        raise ValueError("A companion GPU-budget queue is active; do not start another primary") from error
             original = self.inventory
             peak = 0
 
             def guarded_inventory():
                 nonlocal peak
+                if sharing:
+                    # Take over the main lock if the earlier queue has finished.
+                    claim_primary_lock()
                 inventory = original()
-                used = process_memory_bytes(inventory["7"]["uuid"],
-                                            {w["process"].pid for w in self.active})
+                used = process_memory_bytes(inventory[str(PHYSICAL_GPU)]["uuid"],
+                                            None if sharing else {w["process"].pid for w in self.active})
                 if used > peak:
                     peak = used
                     _budget_json(self.args.output_root / "_launcher/memory_budget.json", {
-                        "physical_gpu": 7, "budget_bytes": int(budget * 10**9),
+                        "physical_gpu": PHYSICAL_GPU, "budget_bytes": int(budget * 10**9),
                         "peak_observed_worker_bytes": peak,
+                        "scope": "all this user's budgeted workers" if sharing else "this controller's workers",
                         "note": "Process VRAM polled every queue cycle; no hardware isolation",
                     })
                 if used >= budget * 10**9:
                     # ValueError exits the queue and stops only its own workers.
-                    raise ValueError("GPU-7 worker VRAM reached the declared budget; stopping this controller's workers")
+                    raise ValueError(f"GPU-{PHYSICAL_GPU} worker VRAM reached the declared budget; stopping this controller's workers")
+                if sharing:
+                    # Leave admission headroom for both cohorts. The real GPU
+                    # free-memory check still also accounts for other projects.
+                    inventory = {key: dict(value) for key, value in inventory.items()}
+                    inventory[str(PHYSICAL_GPU)]["free"] = min(
+                        inventory[str(PHYSICAL_GPU)]["free"], int(budget * 10**9) - used)
                 return inventory
 
             self.inventory = guarded_inventory
             old_fds = getattr(self.args, "worker_lock_fds", ())
-            self.args.worker_lock_fds = (*old_fds, gpu_lock.fileno())
+            self.args.worker_lock_fds = (*old_fds, gpu_lock.fileno(),
+                                         *((companion.fileno(),) if companion is not None else ()))
             try:
                 return super().run(devices, lock)
             finally:

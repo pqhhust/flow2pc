@@ -217,7 +217,7 @@ def _numerical_failure(error):
 
 @torch.no_grad()
 def evaluate(student, teacher, data, settings, device, output_dir=None, *, teacher_cache=None,
-             initial_population=None):
+             initial_population=None, save_comparison=True):
     """Both prediction modes are diagnostics; neither selects the checkpoint.
 
     Direct samples get separate RNG scopes so enabling them cannot change ODE
@@ -226,16 +226,31 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
     An optional run-local cache reuses only deterministic frozen teacher work.
     An explicit initial_population supplies evaluation-only earliest-time
     states in saved model coordinates; default dataset sources are unchanged.
+    save_comparison controls image generation only; saved metrics and sample
+    arrays do not depend on this flag. direct_pc_only skips both ODE fields,
+    preserving direct draws, references, distances and plotting conventions.
     """
     device = torch.device(device)
+    direct_pc_only = settings.get("direct_pc_only", False)
+    if type(direct_pc_only) is not bool:
+        raise ValueError("direct_pc_only must be boolean")
+    if direct_pc_only and student is None:
+        raise ValueError("Direct-PC-only evaluation requires a student")
+    if type(save_comparison) is not bool:
+        raise ValueError("save_comparison must be boolean")
     samples, seed = int(settings.get("samples", 512)), int(settings.get("seed", 2026))
     if samples < 0 or int(settings.get("batch_size", 128)) < 1:
         raise ValueError("Evaluation samples must be nonnegative and batch_size positive")
     if int(settings.get("ode_substeps", 16)) < 1:
         raise ValueError("Evaluation ode_substeps must be positive")
     protocol = benchmark(data)
+    if "student_selection" in settings:
+        protocol["note"] = (
+            "PC checkpoint selection follows the recorded student_selection; "
+            "this is a distillation protocol, not a published teacher-selection rule"
+        )
     if "rollout_origin" in settings:
-      protocol["rollout_origin"] = settings["rollout_origin"]
+        protocol["rollout_origin"] = settings["rollout_origin"]
 
     if initial_population is not None:
         if (
@@ -266,12 +281,13 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
     if student is not None:
         student.eval()
     arrays, report = {}, {"schema_version": 2, "space": units, "by_time": {},
+        "evaluation_mode": "direct_pc_only" if direct_pc_only else "ode_and_direct_pc",
         "times": data.times.tolist(), "heldout_indices": data.heldout_indices,
         "protocol": {**protocol, "settings": settings,
                      "emd_formula": "uniform-mass W1, Euclidean costs, full dimension",
                      "w2_formula": "sqrt(uniform-mass OT with squared Euclidean costs)",
                      "transport_w2_population_policy": w2_policy,
-                     "student_selection": "validation_velocity_MSE_only"}}
+                     "student_selection": settings.get("student_selection", "validation_velocity_MSE_only")}}
     info = getattr(data, "source_info", {})
     if info.get("physical_times") is not None:
         report["physical_times"] = info["physical_times"]
@@ -296,8 +312,8 @@ def evaluate(student, teacher, data, settings, device, output_dir=None, *, teach
             times = data.times.to(initial)
             arrays["times"] = times.cpu().numpy()
             paths = {}
-            modes = [("teacher_ode", _teacher_ode_field(teacher))]
-            if student is not None:
+            modes = [] if direct_pc_only else [("teacher_ode", _teacher_ode_field(teacher))]
+            if student is not None and not direct_pc_only:
                 modes.append(("student_ode", student.velocity))
             for name, velocity in modes:
                 try:
@@ -979,7 +995,7 @@ def save_figures(directory):
                     ax.scatter(predicted[:, 0], predicted[:, 1], s=3, alpha=.35, label=name)
                 ax.set_title(f"{name} | t={times[index]:.3g}")
                 ax.legend(fontsize=7)
-        fig.suptitle("Observed / teacher ODE / student ODE / direct PC | raw coordinates")
+        fig.suptitle("Observed / " + " / ".join(modes) + " | raw coordinates")
         fig.tight_layout()
         path = directory / "comparison.png"
         fig.savefig(path, dpi=150, bbox_inches="tight")

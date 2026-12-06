@@ -1,0 +1,53 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_2
+dataset: eb
+teacher:
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/eb/checkpoints/last.pt
+  name: alicfm
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/student-sweep-100/alicfm/eb/eb-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-d7f1522b1981
+  pinned_checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/alicfm/eb/eb-alicfm-hclt-h192-f32-lr0.003-b64-n20000-s0-d7f1522b1981/checkpoints/best.pt
+  pinned_checkpoint_sha256: d72b79bfc18027ccca87f6187578a69e3d5069545bafb5e67acb1ec2c8657634
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  observed_masks:
+  - - 0
+  - - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 1024
+  conditional_draw_sizes:
+  - 128
+  condition_bandwidths:
+  - 0.1
+  primary_bandwidth: 0.1
+  min_effective_components: 20
+  tune_samples: 256
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 10000
+logging:
+  project: flow2pc
+  mode: online
+  name: eb-alicfm-e3_2-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_2/alicfm/eb

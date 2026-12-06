@@ -25,7 +25,7 @@ This repository is a research project that **reconfigures pretrained flow-matchi
 - Inspect `src/flow2pc/pc/`, `src/flow2pc/pretrain/models/alicfm/`, the shared utilities, and relevant tests before editing. Keep the HCLT model and all directly or indirectly imported helpers intact.
 - Preserve real-data distillation model/checkpoint/teacher interfaces. Before archiving a file, inspect its callers and transitive imports. Do not remove mixed-purpose files just because some of their branches are unused.
 - The user requested scripts only: do not run training, distillation, evaluation or tests without a new explicit request. Read-only inspection and file edits remain allowed.
-- New run scripts must use physical GPU 7 only, with a combined 16 GB VRAM budget for our workers. Parallel jobs may share GPU 7 within that budget; do not schedule other GPUs. Preserve historical scripts/artifacts as historical records, and do not launch them without adapting their resource settings.
+- New run scripts must use physical GPU 1 only, with a combined 16 GB VRAM budget for our workers. Parallel jobs may share GPU 1 within that budget; do not schedule other GPUs. This supersedes the earlier GPU-7 policy. Preserve historical scripts/artifacts as historical records, and do not launch them without adapting their resource settings.
 - Reuse and test existing PC implementations rather than silently rewriting their mathematics.
 - Never automatically download large datasets or commit raw data, processed arrays, checkpoints, logs, or secrets.
 

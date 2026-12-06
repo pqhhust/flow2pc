@@ -49,7 +49,7 @@ DEFAULTS = dict(
 
 
 def resolve_evaluation(value):
-    if not isinstance(value, dict) or set(value) - set(DEFAULTS) - {"image_dir", "protocol", "time_indices"}:
+    if not isinstance(value, dict) or set(value) - set(DEFAULTS) - {"image_dir", "protocol", "time_indices", "direct_pc_only"}:
         raise ValueError("Unknown evaluation settings")
     result = {**DEFAULTS, **value}
     if "protocol" in value and value["protocol"] not in ("shared_ode", "native_otpfm"):
@@ -62,6 +62,8 @@ def resolve_evaluation(value):
             raise ValueError("evaluation.time_indices must be sorted unique nonnegative marginal indices")
     if type(result["enabled"]) is not bool:
         raise ValueError("evaluation.enabled must be boolean")
+    if "direct_pc_only" in value and type(value["direct_pc_only"]) is not bool:
+        raise ValueError("evaluation.direct_pc_only must be boolean")
     for key in (
         "num_samples",
         "metric_samples",

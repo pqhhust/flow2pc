@@ -1,0 +1,51 @@
+# Full 100D student; no PCA refit, no held-out-time density supervision.
+# Preserve original dataset/teacher/query and final benchmark settings.
+stage: distill
+seed: 0
+teacher:
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/alicfm/cite100/checkpoints/last.pt
+  name: alicfm
+student:
+  name: hclt
+  params:
+    num_latents: 256
+    time_embedding_dim: 32
+    time_feature_seed: 0
+distillation:
+  sampler:
+    name: teacher_interpolant
+    params: {}
+  device: cuda:0
+  steps: 20000
+  batch_size: 64
+  lr: 0.001
+  validate_every: 1000
+  checkpoint_every: 1000
+  log_every: 100
+  validation_batches: 4
+  validation_batch_size: 128
+  resume: true
+  validation_scope: observed_rows
+  source_nll_weight: 0.1
+  source_nll_validation: true
+  checkpoint_selection: validation_objective
+  validation_population_metrics: false
+logging:
+  mode: online
+  project: flow2pc
+  name: cite100d-alicfm-hclt-initial-nll-intensive
+output:
+  dir: /data/lthung/flow2pc/distill/alicfm-initial-nll-manual-v1/cite100
+evaluation:
+  enabled: true
+  num_samples: 2048
+  metric_samples: 2048
+  batch_size: 64
+  seed: 2026
+  solver: dopri5
+  tolerance: 1.0e-05
+  ode_steps: 100
+  max_nfe: 50000
+  metric_space: historical
+  source_split: all
+  reference_split: all

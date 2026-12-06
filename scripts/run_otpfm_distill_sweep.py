@@ -167,11 +167,14 @@ def execute(args, runs, *, report=summary, details=None):
     """Shared metadata preview and worker queue for student sweep controllers."""
     budget = getattr(args, "gpu_memory_budget_gb", None)
     if budget is not None:
-        from flow2pc.utils.gpu_budget import worker_allocation_bytes
+        from flow2pc.utils.gpu_budget import PHYSICAL_GPU, worker_allocation_bytes
 
-        if args.gpus != "7" or args.max_parallel > args.workers_per_gpu:
-            raise ValueError("Budgeted launch requires physical GPU 7 only and max_parallel <= workers_per_gpu")
+        if args.gpus != str(PHYSICAL_GPU) or args.max_parallel > args.workers_per_gpu:
+            raise ValueError(f"Budgeted launch requires physical GPU {PHYSICAL_GPU} only and max_parallel <= workers_per_gpu")
         worker_allocation_bytes(budget, args.workers_per_gpu)
+    sharing = getattr(args, "share_gpu_budget", False)
+    if sharing and (budget != 16 or args.workers_per_gpu > 4 or args.max_parallel > 4):
+        raise ValueError("Companion queue requires the combined 16 GB budget and at most four additional workers")
     if (min(args.workers_per_gpu, args.threads) < 1 or args.max_parallel < (1 if budget else 2)
             or args.worker_retries < 0
             or any(not math.isfinite(v) or v <= 0
@@ -179,8 +182,9 @@ def execute(args, runs, *, report=summary, details=None):
         raise ValueError("Invalid parallel resource settings")
     args.output_root = args.output_root.expanduser().resolve()
     selection_modes = {r.config["distillation"].get("checkpoint_selection", "velocity_mse") for r in runs}
-    selection_label = ("validation_velocity_MSE_plus_weighted_observed_NLL"
-                       if selection_modes == {"validation_objective"} else
+    initial_density = all("source_nll_weight" in r.config["distillation"] for r in runs)
+    selection_label = ("validation_velocity_MSE_plus_weighted_initial_NLL"
+                       if selection_modes == {"validation_objective"} and initial_density else
                        "validation_velocity_MSE_only" if selection_modes == {"velocity_mse"} else "per_recipe")
     for run in runs:
         batch.inspect_run(run, args.retry_incomplete)
@@ -195,7 +199,9 @@ def execute(args, runs, *, report=summary, details=None):
         "gpus": args.gpus, "max_parallel": args.max_parallel,
         "workers_per_gpu": args.workers_per_gpu, "min_free_gb": args.min_free_gb,
         **({"gpu_memory_budget_gb": budget,
-            "worker_allocator_limit_bytes": worker_allocation_bytes(budget, args.workers_per_gpu)}
+            "worker_allocator_limit_bytes": (10**9 if sharing else worker_allocation_bytes(budget, args.workers_per_gpu)),
+            "share_gpu_budget": sharing,
+            "memory_guard_scope": "all this user's budgeted workers" if sharing else "this controller's workers"}
            if budget is not None else {}),
         "output_root": str(args.output_root), "wandb_project": "flow2pc",
         "controller_loaded_torch": "torch" in sys.modules,

@@ -16,6 +16,9 @@ def checkpoint_training_config(checkpoint, *, resume=False):
     ]
     if resume and any(float(weight) != 0.0 for weight in legacy_weights):
         raise ValueError("Cannot resume a legacy checkpoint with nonzero source NLL weight")
+    if resume and (training.get("objective", "velocity_mse") != "velocity_mse"
+                   or training.get("observed_nll_weight", 0) != 0):
+        raise ValueError("Cannot resume a retired all-time NLL training objective")
     training.pop("source_nll_weight", None)
     return config
 
@@ -25,9 +28,8 @@ def validate_resume_training(checkpoint, training):
     defaults = {"batch_size": 128, "lr": 0.001, "seed": 42, "gradient_clip": 1.0,
                 "validation_scope": "dataset", "validation_batches": 4,
                 "validation_batch_size": 128, "source_initialization": "legacy",
-                "objective": "velocity_mse", "observed_nll_weight": 0.0,
+                "objective": "velocity_mse",
                 "query_sampler": "method_path", "query_ode_substeps": 16,
-                "init_checkpoint": None,
                 "direct_validation_samples": 512,
                 "direct_validation_seeds": [1234, 1235, 1236],
                 "direct_report_seeds": [2026, 2027, 2028],
@@ -161,7 +163,6 @@ def validate_config(config):
             "device",
             "output_dir",
             "resume_checkpoint",
-            "init_checkpoint",
             "gradient_clip",
             "log_every",
             "validate_every",
@@ -176,7 +177,6 @@ def validate_config(config):
             "objective",
             "query_sampler",
             "query_ode_substeps",
-            "observed_nll_weight",
             "direct_validation_samples",
             "direct_validation_seeds",
             "direct_report_seeds",
@@ -237,23 +237,8 @@ def validate_config(config):
         or config.training.get("validation_scope") != "observed_rows"
     ):
         raise ValueError("Teacher ODE queries require pure velocity MSE and observed-row velocity selection")
-    if objective not in ("velocity_mse", "velocity_observed_nll", "observed_nll_only"):
-        raise ValueError("Invalid distillation objective")
-    if config.training.get("init_checkpoint") is not None:
-        if (not isinstance(config.training["init_checkpoint"], str)
-                or not config.training["init_checkpoint"]
-                or objective != "observed_nll_only"):
-            raise ValueError("init_checkpoint requires NLL-only training")
-    if objective == "velocity_observed_nll":
-        weight = config.training.get("observed_nll_weight")
-        if (type(weight) not in (int, float) or not math.isfinite(weight) or weight < 0
-                or (config.dataset["name"] not in ("multi", "mfm_snapshots")
-                    and not (config.teacher["name"] == "metric_flow"
-                             and config.dataset["name"] == "eb"
-                             and isinstance(native, dict) and native.get("family") == "eb"))):
-            raise ValueError("Observed NLL requires an explicit nonnegative weight and supported data")
-    elif "observed_nll_weight" in config.training:
-        raise ValueError("observed_nll_weight requires velocity_observed_nll objective")
+    if objective != "velocity_mse":
+        raise ValueError("MFM/MMFM distillation supports velocity_mse only")
     direct = config.training.get("selection_metric") in ("direct_w1", "direct_w2")
     if direct:
         if (structure != "hclt"
@@ -365,4 +350,3 @@ def validate_config(config):
         raise ValueError("wandb.mode must be disabled, offline, or online")
     if config.evaluation.get("decode_images") and config.dataset["name"] != "afhq":
         raise ValueError("decode_images requires the afhq dataset")
-

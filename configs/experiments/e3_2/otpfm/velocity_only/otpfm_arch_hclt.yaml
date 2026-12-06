@@ -1,0 +1,54 @@
+# Frozen pure-velocity phase-one checkpoint; no NLL training, no retraining.
+# Exact checkpoint/hash pinned; student queries use direct PC, teacher reference uses ODE/KDE.
+stage: evaluate
+experiment: e3_2
+dataset: arch
+teacher:
+  name: otpfm
+  data_root: /data/pqhung_group/pdtung/flow2pc/data/arch/seed42
+  checkpoint: /data/lthung/flow2pc/pretrained-teachers/otpfm/arch/checkpoints/last.pt
+selection:
+  student_roots:
+  - /data/lthung/flow2pc/distill/student-sweep-100/otpfm/arch/arch-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-131df7b5af6e
+  pinned_checkpoint: /data/lthung/flow2pc/distill/student-sweep-100/otpfm/arch/arch-otpfm-hclt-h256-f128-lr0.003-b64-n20000-s0-131df7b5af6e/checkpoints/best.pt
+  pinned_checkpoint_sha256: 36cc0a61529b5d4e00ed177af229a56baf7f4d4183286c0a54c28e8c62b685c6
+  metric: validation_selection_score
+device: cuda:0
+evaluation:
+  student_inference: direct_pc
+  time_indices:
+  - 1
+  observed_masks:
+  - - 0
+  - - 1
+  levels:
+  - 0.5
+  - 0.7
+  - 0.9
+  - 0.95
+  seeds:
+  - 0
+  bank_sizes:
+  - 1024
+  conditional_draw_sizes:
+  - 128
+  condition_bandwidths:
+  - 0.1
+  primary_bandwidth: 0.1
+  min_effective_components: 20
+  tune_samples: 256
+  energy_samples: 256
+  max_test_samples: 128
+  source_split: all
+  reference_split: test
+  batch_size: 32
+  kde_chunk_size: 128
+  solver: dopri5
+  tolerance: 1.0e-05
+  max_nfe: 10000
+logging:
+  project: flow2pc
+  mode: online
+  name: arch-otpfm-e3_2-velocity-only-direct-pc
+output:
+  dir: /data/lthung/flow2pc/experiments/velocity-only-e3-v1/e3_2/otpfm/arch
