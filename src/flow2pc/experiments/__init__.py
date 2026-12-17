@@ -3,6 +3,9 @@
 from importlib import import_module
 
 EXPERIMENTS = {
+    "e1_1": "flow2pc.experiments.e1_1",
+    "e1_2": "flow2pc.experiments.e1_2",
+    "e2_1": "flow2pc.experiments.e2_1",
     "e3_1": "flow2pc.experiments.e3_1",
     "e3_2": "flow2pc.experiments.e3_2",
     "e4": "flow2pc.experiments.e4",

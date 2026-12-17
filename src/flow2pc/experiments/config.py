@@ -20,20 +20,34 @@ def resolve(raw, base):
     teacher = mapping(raw["teacher"], "teacher", {
         "name", "checkpoint", "legacy_metadata", "generator_checkpoint", "data_root",
     }, {"name", "checkpoint"})
-    if teacher["name"] not in ("alicfm", "otpfm"):
+    four_teacher_exp = raw["experiment"] in ("e1_1", "e1_2", "e2_1")
+    allowed_teachers = (
+        ("mfm", "mmfm", "otpfm", "alicfm")
+        if four_teacher_exp
+        else ("alicfm", "otpfm")
+    )
+    if teacher["name"] not in allowed_teachers:
         raise ValueError("Experiments currently support ALI-CFM and OTP-FM")
     for key in ("checkpoint", "legacy_metadata", "generator_checkpoint", "data_root"):
         if key in teacher:
             teacher[key] = resolve_path(teacher[key], base, f"teacher.{key}")
     if teacher["name"] != "alicfm" and "legacy_metadata" in teacher:
         raise ValueError("Only ALI-CFM supports explicit historical metadata")
+    required_selection = () if four_teacher_exp else ("student_roots",)
     selection = mapping(raw["selection"], "selection", {
         "student_roots", "metric", "pinned_checkpoint", "pinned_checkpoint_sha256",
-    }, {"student_roots"})
-    roots = selection["student_roots"]
-    if not isinstance(roots, list) or not roots:
-        raise ValueError("selection.student_roots must be a nonempty list")
-    selection["student_roots"] = [resolve_path(p, base, "student_roots") for p in roots]
+    }, required_selection)
+    if "student_roots" in selection:
+        roots = selection["student_roots"]
+        if not isinstance(roots, list) or not roots:
+            raise ValueError("selection.student_roots must be a nonempty list")
+        selection["student_roots"] = [resolve_path(p, base, "student_roots") for p in roots]
+    elif four_teacher_exp:
+        if "pinned_checkpoint" not in selection:
+            raise ValueError(
+                f"{raw['experiment'].upper()} selection requires selection.student_roots or selection.pinned_checkpoint"
+            )
+        selection["student_roots"] = []
     if "pinned_checkpoint" in selection:
         selection["pinned_checkpoint"] = resolve_path(selection["pinned_checkpoint"], base, "selection.pinned_checkpoint")
     if "pinned_checkpoint_sha256" in selection:
@@ -47,9 +61,13 @@ def resolve(raw, base):
         "direct_pc_emd_heldout", "direct_pc_emd_mean", "direct_pc_w2_heldout", "direct_pc_w2_mean",
     ):
         raise ValueError("Select by a saved validation score, student ODE W1, or direct-PC W1/W2")
-    raw.setdefault("device", "cpu")
+    raw.setdefault("device", "auto" if raw["experiment"] == "e2_1" else "cpu")
     if not isinstance(raw["device"], str):
         raise ValueError("device must be a device string")
+    if four_teacher_exp:
+        from flow2pc.experiments.e2_1.config import validate_e2_1_device_string
+
+        raw["device"] = validate_e2_1_device_string(raw["device"])
     output = mapping(raw["output"], "output", {"dir"}, {"dir"})
     output["dir"] = resolve_path(output["dir"], base, "output.dir")
     logging = mapping(raw.setdefault("logging", {}), "logging", {"mode", "project", "entity", "name"})
@@ -74,8 +92,23 @@ def resolve(raw, base):
     out = Path(output["dir"])
     if any(out == Path(root) or out.is_relative_to(Path(root)) for root in selection["student_roots"]):
         raise ValueError("Experiment output must be outside the student search roots")
+    if four_teacher_exp and "pinned_checkpoint" in selection:
+        pinned_path = Path(selection["pinned_checkpoint"])
+        pinned_run = pinned_path.parent.parent if pinned_path.parent.name == "checkpoints" else None
+        if out == pinned_path or (pinned_run is not None and (out == pinned_run or out.is_relative_to(pinned_run))):
+            raise ValueError("Experiment output must be outside the pinned student directory")
     path = Path(teacher["checkpoint"])
-    teacher_run = path.parent if "legacy_metadata" in teacher else path.parent.parent
-    if out == teacher_run or out.is_relative_to(teacher_run):
-        raise ValueError("Experiment output must be outside the frozen teacher directory")
+    if four_teacher_exp:
+        if "legacy_metadata" in teacher:
+            teacher_run = path.parent
+        elif path.parent.name in ("checkpoints", "flow_model", "geopath_model"):
+            teacher_run = path.parent.parent
+        else:
+            teacher_run = None
+        if out == path or (teacher_run is not None and (out == teacher_run or out.is_relative_to(teacher_run))):
+            raise ValueError("Experiment output must be outside the frozen teacher directory")
+    else:
+        teacher_run = path.parent if "legacy_metadata" in teacher else path.parent.parent
+        if out == teacher_run or out.is_relative_to(teacher_run):
+            raise ValueError("Experiment output must be outside the frozen teacher directory")
     return raw

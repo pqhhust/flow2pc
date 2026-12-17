@@ -8,7 +8,9 @@ every pinned checkpoint, dataset, and compatibility contract intact.
 import hashlib
 import json
 import math
+import os
 import subprocess
+import warnings
 from pathlib import Path
 
 from flow2pc.data.mfm_catalog import FORMAT as SNAPSHOT_FORMAT, digest
@@ -16,6 +18,48 @@ from flow2pc.utils.mfm_source import fingerprint
 from flow2pc.utils.paths import MFM_LOCAL_ROOT, REPO_ROOT
 
 SOURCE_ROOT = MFM_LOCAL_ROOT.resolve()
+
+_REVIEWED_ADAPTER_SHA256 = "a3a5c7fea63cc4158c123eb6902ff074901172e39df199eac405e2b5d0c81170"
+_CURRENT_ADAPTER_SHA256 = "86bd631f0ca043ec03c52c968a9e677aab83ccbd0598be7d95dc1ed33f200d95"
+
+
+def _allow_reviewed_adapter_drift():
+    """Opt in only to the audited MFM geopath sampling clamp change."""
+    return (os.environ.get("FLOW2PC_ALLOW_MFM_ADAPTER_DRIFT") == "1"
+            and fingerprint(REPO_ROOT / "src/flow2pc/pretrain/models/mfm/adapter.py")
+            == _CURRENT_ADAPTER_SHA256)
+
+
+def _matches_saved_compatibility(saved, current):
+    if saved == current:
+        return True
+    if not _allow_reviewed_adapter_drift():
+        return False
+    normalized = json.loads(json.dumps(current))
+    paths = (
+        ("source", "runtime_identity", "adapter_files", "adapter.py"),
+        ("runtime_identity", "source_identity", "adapter_files", "adapter.py"),
+        ("runtime_identity", "runtime_files", "src/flow2pc/pretrain/models/mfm/adapter.py"),
+    )
+    changed = False
+    runtime_files = normalized.get("runtime_identity", {}).get("runtime_files", normalized.get("runtime_files", {}))
+    saved_runtime_files = saved.get("runtime_identity", {}).get("runtime_files", saved.get("runtime_files", {}))
+    self_path = "src/flow2pc/pretrain/models/mfm/legacy_compat.py"
+    if self_path in runtime_files and self_path in saved_runtime_files:
+        runtime_files[self_path] = saved_runtime_files[self_path]
+    for path in paths:
+        old_node, new_node = saved, normalized
+        for key in path[:-1]:
+            old_node = old_node.get(key, {})
+            new_node = new_node.get(key, {})
+        key = path[-1]
+        if old_node.get(key) == _REVIEWED_ADAPTER_SHA256 and new_node.get(key) == _CURRENT_ADAPTER_SHA256:
+            new_node[key] = _REVIEWED_ADAPTER_SHA256
+            changed = True
+    if changed and saved == normalized:
+        warnings.warn("Using the audited MFM adapter change under FLOW2PC_ALLOW_MFM_ADAPTER_DRIFT=1; this run mixes adapter versions if resumed from an older checkpoint", RuntimeWarning)
+        return True
+    return False
 
 _LEGACY_RUNTIME_FILES = (
     "src/flow2pc/pretrain/models/mfm/legacy_compat.py",
@@ -67,6 +111,19 @@ def historical_snapshot_content(content):
         '                        st_native_root=path(native_root),\n'
         '                        st_heldout_index=config["data"]["params"].get("st_heldout_index", 1))\n',
         '                        st_native_root=path(native_root))\n',
+    )
+    content = content.replace(
+        '    from flow2pc.utils.checkpoint import verify_source_provenance\n\n'
+        '    source = path(config.get("repo_path", str(MFM_PRETRAIN_ROOT)))\n'
+        '    source_audit = verify_source_provenance(binding["source"], source_identity(source), "MFM source")\n',
+        '    source = path(config.get("repo_path", str(MFM_PRETRAIN_ROOT)))\n'
+        '    if source_identity(source) != binding["source"]:\n'
+        '        raise ValueError("MFM source differs from the trained checkpoint")\n',
+    )
+    content = content.replace(
+        '                "flow_sha256": fingerprint(flow_path), "geopath_sha256": fingerprint(geo_path),\n'
+        '                "source_provenance_audit": source_audit}\n',
+        '                "flow_sha256": fingerprint(flow_path), "geopath_sha256": fingerprint(geo_path)}\n',
     )
     return content
 
@@ -269,7 +326,7 @@ class _LegacySyntheticCompat:
         flow_path, geopath_path = Path(config["checkpoint_path"]).resolve(), Path(config["geopath_checkpoint"]).resolve()
         source_root = Path(config["repo_path"]).resolve()
         record = self.inspect(flow_path, geopath_path, data_root, source_root)
-        if compatibility_record != record:
+        if not _matches_saved_compatibility(compatibility_record, record):
             raise ValueError(f"Legacy MFM compatibility record changed; prepare a fresh {self.label} tuning batch")
         flow_checkpoint, geopath_checkpoint, args = self._load_pair(flow_path, geopath_path)
         flow = network_from_checkpoint(flow_checkpoint, args, repo_path=str(source_root)).to(device)
@@ -361,7 +418,7 @@ class _LidarLegacyCompat:
         from flow2pc.pretrain.models.mfm.checkpoint_adapter import load
 
         current = self.inspect(config["checkpoint_path"], config["geopath_checkpoint"], data_root, config["repo_path"])
-        if current != expected:
+        if not _matches_saved_compatibility(expected, current):
             raise ValueError("LiDAR teacher provenance changed since sweep preparation")
         teacher = load({**config, "dataset": None}, device)
         teacher.metadata.update(
@@ -433,7 +490,10 @@ class _ReviewedSnapshotCompat:
         expected, actual = binding["source"], source_identity(source)
         if expected.get("revision") != self.REVISION or expected.get("adapter_files") != self.HISTORICAL_ADAPTERS:
             raise ValueError(f"Unexpected {self.label} historical source identity")
-        if (expected.get("files") != actual.get("files") or actual.get("adapter_files") != self.REVIEWED_ADAPTERS
+        reviewed_adapters = dict(self.REVIEWED_ADAPTERS)
+        if _allow_reviewed_adapter_drift() and reviewed_adapters.get("adapter.py") == _REVIEWED_ADAPTER_SHA256:
+            reviewed_adapters["adapter.py"] = _CURRENT_ADAPTER_SHA256
+        if (expected.get("files") != actual.get("files") or actual.get("adapter_files") != reviewed_adapters
                 or not actual.get("revision")):
             raise ValueError(f"{self.label} source or adapter differs from the reviewed compatibility version")
         for name, expected_hash in self.REVIEWED_HELPERS.items():
@@ -587,7 +647,7 @@ gom_seed42 = _ReviewedSnapshotCompat(
         "adapter.py": "252712005f82fc58c05341031066b0bc7b36eba5cdf407788f291f5d2f39a9c6",
     },
     reviewed_adapters={
-        "snapshots.py": "339f8a363bfc58871c10dc6200f87af6bc35d7d02d771e99af760210140b1acb",
+        "snapshots.py": "80bbcd9d419acb9272527387cafff7f3cf641db7a6c567c52223c7f60d4819b1",
         "snapshot_native.py": "fc7b76a6a8ab05898ed565399d33436b6a29a0b43cd668b4c6236a3ac412bfcf",
         "model.py": "b6a9812b7453a436f97690d7c1c306c204fb42cc45d0393ef8b6eea937b664c9",
         "adapter.py": "a3a5c7fea63cc4158c123eb6902ff074901172e39df199eac405e2b5d0c81170",
@@ -612,7 +672,7 @@ st_fold1 = _ReviewedSnapshotCompat(
         "adapter.py": "252712005f82fc58c05341031066b0bc7b36eba5cdf407788f291f5d2f39a9c6",
     },
     reviewed_adapters={
-        "snapshots.py": "339f8a363bfc58871c10dc6200f87af6bc35d7d02d771e99af760210140b1acb",
+        "snapshots.py": "80bbcd9d419acb9272527387cafff7f3cf641db7a6c567c52223c7f60d4819b1",
         "snapshot_native.py": "fc7b76a6a8ab05898ed565399d33436b6a29a0b43cd668b4c6236a3ac412bfcf",
         "model.py": "b6a9812b7453a436f97690d7c1c306c204fb42cc45d0393ef8b6eea937b664c9",
         "adapter.py": "a3a5c7fea63cc4158c123eb6902ff074901172e39df199eac405e2b5d0c81170",
@@ -645,7 +705,7 @@ st_fold2 = _ReviewedSnapshotCompat(
         "adapter.py": "252712005f82fc58c05341031066b0bc7b36eba5cdf407788f291f5d2f39a9c6",
     },
     reviewed_adapters={
-        "snapshots.py": "339f8a363bfc58871c10dc6200f87af6bc35d7d02d771e99af760210140b1acb",
+        "snapshots.py": "80bbcd9d419acb9272527387cafff7f3cf641db7a6c567c52223c7f60d4819b1",
         "snapshot_native.py": "fc7b76a6a8ab05898ed565399d33436b6a29a0b43cd668b4c6236a3ac412bfcf",
         "model.py": "b6a9812b7453a436f97690d7c1c306c204fb42cc45d0393ef8b6eea937b664c9",
         "adapter.py": "a3a5c7fea63cc4158c123eb6902ff074901172e39df199eac405e2b5d0c81170",

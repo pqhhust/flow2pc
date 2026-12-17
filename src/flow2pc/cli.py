@@ -67,9 +67,20 @@ def main(argv=None):
             if args.evaluate:
                 raise ValueError("Experiment configs already evaluate teacher/student pairs; omit --evaluate")
             if args.validate_only:
-                from flow2pc.experiments.selection import select_student
+                if config["experiment"] in ("e1_1", "e1_2"):
+                    from flow2pc.experiments.e1_1.runner import _resolve_selection
 
-                print(json.dumps({"config": config, "selection": select_student(config),
+                    resolved_sel = _resolve_selection(config)
+                elif config["experiment"] == "e2_1":
+                    from flow2pc.experiments.e2_1.runner import _resolve_selection
+
+                    resolved_sel = _resolve_selection(config)
+                else:
+                    from flow2pc.experiments.selection import select_student
+
+                    resolved_sel = select_student(config)
+
+                print(json.dumps({"config": config, "selection": resolved_sel,
                                   "validation": "metadata only; no model, GPU or dataset loaded"}, indent=2))
             else:
                 from flow2pc.experiments import run
