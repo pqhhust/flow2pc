@@ -59,12 +59,20 @@ class MetricPathSampler:
             raise ValueError(
                 "Geopath requires matching endpoint batches and an increasing interval"
             )
-        time = (
-            torch.rand(len(x0), device=x0.device, dtype=x0.dtype) * (right - left)
-            + left
-            if time is None
-            else time.to(x0)
-        )
+        if time is None:
+            time = (
+                torch.rand(len(x0), device=x0.device, dtype=x0.dtype) * (right - left)
+                + left
+            )
+            # Roundoff can place a float32 sample just outside a narrow interval
+            # whose endpoints came from float64 model times.
+            lower = torch.nextafter(time.new_tensor(left), time.new_tensor(right))
+            upper = torch.nextafter(time.new_tensor(right), time.new_tensor(left))
+            if bool(lower > upper):
+                raise ValueError("Geopath interval has no representable interior time")
+            time = time.clamp(min=lower, max=upper)
+        else:
+            time = time.to(x0)
         if time.shape != (len(x0),) or bool(((time < left) | (time > right)).any()):
             raise ValueError("Global sampling times must lie inside their interval")
         t = time.reshape(len(x0), *([1] * (x0.ndim - 1)))

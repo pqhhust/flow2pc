@@ -1,46 +1,24 @@
-# Codex instructions — Flow2PC
+# Flow2PC instructions
 
-This repository is a research project that **reconfigures pretrained flow-matching teachers into time-dependent probabilistic circuits**. Read `docs/ARCHITECTURE_SPEC.md` for the authoritative proposed pipeline and `README_PROPOSAL.md` for the mentor-facing overview. These docs are a **proposal**: inspect the live code and clearly distinguish implemented from planned behavior.
+Flow2PC reconfigures pretrained flow-matching teachers as time-dependent probabilistic circuits. Read `docs/ARCHITECTURE_SPEC.md` (proposed pipeline) and `README_PROPOSAL.md` (overview); check live code and distinguish implemented behavior from proposals.
 
-## Architecture boundaries
+## Architecture and science
 
-- Shared `flow2pc.data`: loaders/metadata for synthetic and real multi-marginal datasets, without bundling full datasets in Git.
-- `flow2pc.pretrain.models`: independently trained original methods **MFM, MMFM, OTP-FM, ALI-CFM** behind common registry and checkpoint/velocity adapter contracts. Their training loops/losses remain method-specific.
-- `flow2pc.distill`: loads **frozen teacher checkpoints**, makes valid time/state queries, and trains PC students in `flow2pc.pc`.
-- Teacher code must not import `distill` or `pc`. Datasets must not import teacher code.
-- The long-term CLI is `python main.py --config <config.yaml>` with `stage: pretrain|distill`.
+- `flow2pc.data` owns synthetic/real multi-marginal loaders and metadata; `pretrain.models` owns independently trained MFM, MMFM, OTP-FM and ALI-CFM behind shared registry/checkpoint/velocity-adapter contracts; `distill` loads frozen teachers, makes valid time/state queries and trains students in `pc`. Keep training losses method-specific. Teacher code must not import `distill`/`pc`; data must not import teacher code. Long-term CLI: `python main.py --config <config.yaml>` with `stage: pretrain|distill`.
+- Track physical observation time, model-normalized time and preprocessing metadata explicitly. Never invent pairings for unpaired marginals or assume the MNIST noise-to-data path generalizes to all teachers.
+- Do not assume a standard-Gaussian initial PC fits real earliest-time marginals: flag incompatibility and get a design decision. Do not substitute generic TorchCFM losses for published methods or present placeholders as reproductions. Adapters must report missing required method-specific context clearly.
 
-## Scientific non-negotiables
+## Compatibility and execution
 
-- Keep physical observation time, model-normalized time, and preprocessing metadata explicit and consistent.
-- Do not invent trajectory pairings in unpaired marginal data.
-- Do not assume the current MNIST noise-to-data path is valid for every multi-marginal teacher.
-- Do not assume a standard Gaussian initial PC distribution fits real earliest-time marginals. Flag incompatibility and obtain a design decision.
-- Do not replace published algorithms with a generic TorchCFM loss or claim placeholder models are actual reproductions.
-- Respect optional method-specific conditioning; a velocity adapter must fail clearly if required context is missing.
+- Baseline: `3eb65ef67e8643dd844c9a9e819899316ffff542`. MNIST trainers/evaluation/classifier/benchmark commands and wrappers were retired at the user's request.
+- Before editing, inspect relevant code/tests, especially `src/flow2pc/pc/`, `src/flow2pc/pretrain/models/alicfm/` and shared utilities. Preserve HCLT and all imported helpers, plus real-data distillation model/checkpoint/teacher interfaces. Check callers and transitive imports before archiving; mixed-purpose files may still be needed.
+- User requested scripts only: do not run training, distillation, evaluation or tests without a new explicit request. Read-only inspection and edits are allowed. Add/run tests or lint only when requested.
+- New run scripts must target physical GPU 1, with at most 16 GB combined VRAM for our workers. Do not schedule other GPUs. Preserve historical scripts/artifacts; adapt resource settings before any launch.
+- Reuse existing PC implementations; do not silently change their mathematics. Never auto-download large datasets or commit raw/processed data, checkpoints, logs or secrets.
 
-## Existing repo compatibility
+## Workflow and ownership
 
-- The original PC baseline is `3eb65ef67e8643dd844c9a9e819899316ffff542`. MNIST trainers, evaluation, classifier, benchmark commands and their wrappers have since been retired at the user's explicit request.
-- Inspect `src/flow2pc/pc/`, `src/flow2pc/pretrain/models/alicfm/`, the shared utilities, and relevant tests before editing. Keep the HCLT model and all directly or indirectly imported helpers intact.
-- Preserve real-data distillation model/checkpoint/teacher interfaces. Before archiving a file, inspect its callers and transitive imports. Do not remove mixed-purpose files just because some of their branches are unused.
-- The user requested scripts only: do not run training, distillation, evaluation or tests without a new explicit request. Read-only inspection and file edits remain allowed.
-- New run scripts must use physical GPU 1 only, with a combined 16 GB VRAM budget for our workers. Parallel jobs may share GPU 1 within that budget; do not schedule other GPUs. This supersedes the earlier GPU-7 policy. Preserve historical scripts/artifacts as historical records, and do not launch them without adapting their resource settings.
-- Reuse and test existing PC implementations rather than silently rewriting their mathematics.
-- Never automatically download large datasets or commit raw data, processed arrays, checkpoints, logs, or secrets.
-
-## Development workflow
-
-1. Read current code and the spec; produce a short, scoped implementation plan.
-2. Work on **one approved phase at a time**. Phase 1 is the installable skeleton/CLI/registries/toy dataset/checkpoint contract, **not all four research paper integrations**.
-3. Make minimal reviewable changes, add tests for contracts and regressions, and run available lint/tests.
-4. State precisely what was implemented, which tests were actually run, limitations, and remaining integration work.
-5. Do not commit/push, install system-wide dependencies, vendor unlicensed code, or change scientific semantics without explicit request.
-
-## Shared ownership
-
-- Contributor A: ALI-CFM and OTP-FM method folders.
-- Contributor B: MFM and MMFM method folders.
-- Shared registries/data/CLI/checkpoint utilities: coordinated changes and review.
-
-When instructions conflict or science semantics are unclear, **report the conflict and propose options instead of guessing**.
+- Read code/spec and state a short scoped plan. Work one approved phase at a time: phase 1 is the installable skeleton, CLI, registries, toy data and checkpoint contract—not four paper integrations.
+- Make minimal reviewable changes. Report what changed, checks actually run, limitations and remaining integration work. No commit/push, system-wide installs, unlicensed vendoring or scientific changes without explicit request.
+- ALI-CFM/OTP-FM: Contributor A. MFM/MMFM: Contributor B. Shared registries/data/CLI/checkpoint utilities require coordination and review.
+- If instructions conflict or scientific semantics are unclear, explain the conflict and offer options; do not guess.

@@ -27,17 +27,18 @@ def checkpoint_training_config(checkpoint, *, resume=False):
     """Normalize legacy metadata in memory; never rewrite checkpoint artifacts."""
     config = deepcopy(checkpoint["training_config"])
     training = config["training"]
-    legacy_weights = [
-        container["source_nll_weight"]
-        for container in (checkpoint, training)
-        if "source_nll_weight" in container
-    ]
-    if resume and any(float(weight) != 0.0 for weight in legacy_weights):
-        raise ValueError("Cannot resume a legacy checkpoint with nonzero source NLL weight")
+    if "source_density_protocol" not in checkpoint:
+        legacy_weights = [
+            container["source_nll_weight"]
+            for container in (checkpoint, training)
+            if "source_nll_weight" in container
+        ]
+        if resume and any(float(weight) != 0.0 for weight in legacy_weights):
+            raise ValueError("Cannot resume a legacy checkpoint with nonzero source NLL weight")
+        training.pop("source_nll_weight", None)
     if resume and (training.get("objective", "velocity_mse") != "velocity_mse"
                    or training.get("observed_nll_weight", 0) != 0):
         raise ValueError("Cannot resume a retired all-time NLL training objective")
-    training.pop("source_nll_weight", None)
     return config
 
 
@@ -52,9 +53,21 @@ def validate_resume_training(checkpoint, training):
                 "direct_validation_seeds": [1234, 1235, 1236],
                 "direct_report_seeds": [2026, 2027, 2028],
                 "direct_validation_bank": None,
-                "direct_validation_bank_seed": 2025}
+                "direct_validation_bank_seed": 2025,
+                "min_selection_step": 1,
+                "early_validate_every": 250, "early_validate_until": 0,
+                "validate_initial": False, "validate_every": 1000,
+                "lr_schedule": "constant",
+                "min_lr_ratio": 0.0}
     if previous.get("selection_metric", "velocity_mse") != training.get("selection_metric", "velocity_mse"):
         raise ValueError("Resume selection metric differs; use a fresh output directory")
+    if ("source_nll_weight" in previous) != ("source_nll_weight" in training):
+        raise ValueError("Resume training.source_nll_weight changed; use a fresh output directory")
+    if "source_nll_weight" in training:
+        if float(previous["source_nll_weight"]) != float(training["source_nll_weight"]):
+            raise ValueError("Resume training.source_nll_weight changed; use a fresh output directory")
+        if previous.get("source_nll_validation", True) != training.get("source_nll_validation", True):
+            raise ValueError("Resume training.source_nll_validation changed; use a fresh output directory")
     for key, default in defaults.items():
         if previous.get(key, default) != training.get(key, default):
             raise ValueError(f"Resume training.{key} changed; use a fresh output directory")
@@ -186,6 +199,7 @@ def validate_config(config):
             "gradient_clip",
             "log_every",
             "validate_every",
+            "early_validate_every", "early_validate_until", "validate_initial",
             "checkpoint_every",
             "validation_scope",
             "validation_batches",
@@ -195,6 +209,8 @@ def validate_config(config):
             "rollout_protocol",
             "source_initialization",
             "objective",
+            "source_nll_weight",
+            "source_nll_validation",
             "query_sampler",
             "query_ode_substeps",
             "direct_validation_samples",
@@ -202,6 +218,9 @@ def validate_config(config):
             "direct_report_seeds",
             "direct_validation_bank",
             "direct_validation_bank_seed",
+            "min_selection_step",
+            "lr_schedule",
+            "min_lr_ratio",
         },
         "evaluation": {
             "enabled",
@@ -246,6 +265,13 @@ def validate_config(config):
     for key, default in counts.items():
         if int(config.training.get(key, default)) < 1:
             raise ValueError(f"{key} must be positive")
+    for key, default, minimum in (("early_validate_every", 250, 1),
+                                  ("early_validate_until", 0, 0)):
+        value = config.training.get(key, default)
+        if type(value) is not int or value < minimum:
+            raise ValueError(f"{key} must be an integer >= {minimum}")
+    if type(config.training.get("validate_initial", False)) is not bool:
+        raise ValueError("validate_initial must be boolean")
     if config.training.get("validation_scope", "dataset") not in ("dataset", "observed_rows", "heldout_times"):
         raise ValueError("Invalid validation_scope")
     if config.training.get("selection_metric", "velocity_mse") not in ("velocity_mse", "teacher_rollout", "student_ode_rollout", "direct_w1", "direct_w2"):
@@ -264,6 +290,17 @@ def validate_config(config):
         raise ValueError("Teacher ODE queries require pure velocity MSE and observed-row velocity selection")
     if objective != "velocity_mse":
         raise ValueError("MFM/MMFM distillation supports velocity_mse only")
+    if "source_nll_weight" in config.training:
+        source_weight = config.training["source_nll_weight"]
+        if (type(source_weight) not in (int, float)
+                or not math.isfinite(source_weight) or source_weight < 0):
+            raise ValueError("training.source_nll_weight must be finite and nonnegative")
+        if query_sampler == "teacher_ode" and source_weight > 0:
+            raise ValueError("Teacher ODE queries require pure velocity MSE and observed-row velocity selection")
+    if "source_nll_validation" in config.training:
+        if (type(config.training["source_nll_validation"]) is not bool
+                or "source_nll_weight" not in config.training):
+            raise ValueError("source_nll_validation must be boolean and requires source_nll_weight")
     direct = config.training.get("selection_metric") in ("direct_w1", "direct_w2")
     if direct:
         if (structure != "hclt"
@@ -354,6 +391,22 @@ def validate_config(config):
         value = float(config.training.get(key, default))
         if not math.isfinite(value) or value <= 0:
             raise ValueError(f"{key} must be finite and positive")
+    total_steps = int(config.training.get("steps", 20000))
+    min_sel_step = config.training.get("min_selection_step", 1)
+    if type(min_sel_step) is not int or not 1 <= min_sel_step <= total_steps:
+        raise ValueError("min_selection_step must be an integer in [1, steps]")
+    lr_schedule = config.training.get("lr_schedule", "constant")
+    if lr_schedule not in ("constant", "cosine"):
+        raise ValueError("lr_schedule must be 'constant' or 'cosine'")
+    min_lr_ratio = config.training.get("min_lr_ratio", 0.0)
+    if (
+        type(min_lr_ratio) not in (int, float)
+        or not math.isfinite(min_lr_ratio)
+        or not 0.0 <= float(min_lr_ratio) <= 1.0
+    ):
+        raise ValueError("min_lr_ratio must be a finite float in [0, 1]")
+    if lr_schedule == "constant" and float(min_lr_ratio) != 0.0:
+        raise ValueError("Nonzero min_lr_ratio requires lr_schedule='cosine'")
     for key, default in (("samples", 128), ("batch_size", 128), ("projections", 32), ("ode_substeps", 8), ("max_nfe", 20000)):
         value = config.evaluation.get(key, default)
         if type(value) is not int or value < (0 if key == "samples" else 1):

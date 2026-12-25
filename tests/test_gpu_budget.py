@@ -70,6 +70,48 @@ def test_companion_cannot_silently_ignore_unidentifiable_workers(monkeypatch):
         process_memory_bytes("GPU-one", None)
 
 
+def test_repo_scoped_budget_includes_own_repo_and_excludes_sibling_checkout(monkeypatch, tmp_path):
+    import flow2pc.utils.gpu_budget as budget
+
+    own_repo = tmp_path / "pdtung/flow2pc"
+    sibling_repo = tmp_path / "lthung/flow2pc"
+    own_repo.mkdir(parents=True)
+    sibling_repo.mkdir(parents=True)
+
+    # Legacy worker without FLOW2PC_BUDGET_REPO_ROOT falls back to /proc/<pid>/cwd.
+    proc_own_legacy = tmp_path / "proc/100"
+    proc_own_legacy.mkdir(parents=True)
+    (proc_own_legacy / "cwd").symlink_to(own_repo)
+    assert budget._matches_repo_root(proc_own_legacy, {}, own_repo) is True
+
+    # Sibling checkout under the same Unix user must be excluded.
+    proc_sibling = tmp_path / "proc/200"
+    proc_sibling.mkdir(parents=True)
+    (proc_sibling / "cwd").symlink_to(sibling_repo)
+    assert budget._matches_repo_root(proc_sibling, {}, own_repo) is False
+
+    # Explicit FLOW2PC_BUDGET_REPO_ROOT overrides cwd lookup.
+    assert budget._matches_repo_root(
+        proc_sibling, {b"FLOW2PC_BUDGET_REPO_ROOT": str(own_repo).encode()}, own_repo
+    ) is True
+    assert budget._matches_repo_root(
+        proc_own_legacy, {b"FLOW2PC_BUDGET_REPO_ROOT": str(sibling_repo).encode()}, own_repo
+    ) is False
+
+    # process_memory_bytes forwards repo_root when pids is None.
+    monkeypatch.setattr(budget.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=(
+        "GPU-one, 100, 1000\nGPU-one, 200, 2000\n")))
+    seen_roots = []
+
+    def fake_is_budgeted(pid, uuid, repo_root=None):
+        seen_roots.append((pid, repo_root))
+        return pid == 100 and repo_root == own_repo
+
+    monkeypatch.setattr(budget, "_is_budgeted_worker", fake_is_budgeted)
+    assert process_memory_bytes("GPU-one", None, repo_root=own_repo) == 1000 * 2**20
+    assert seen_roots == [(100, own_repo), (200, own_repo)]
+
+
 def test_companion_environment_limits_each_additional_worker_to_one_gb(tmp_path):
     from flow2pc.utils.parallel_sweep import BudgetedSweep
 

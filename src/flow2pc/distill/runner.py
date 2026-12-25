@@ -736,6 +736,15 @@ DIRECT_FIELDS = [
     "step", "loss", "velocity_mse",
     "gradient_norm", "validation_loss", "validation_velocity_mse", "selection_score",
 ]
+SOURCE_NLL_METRIC_FIELDS = [
+    "step", "loss", "velocity_mse", "source_nll_per_dimension", "weighted_source_nll",
+    "gradient_norm", "validation_loss", "validation_source_nll_per_dimension",
+]
+SOURCE_NLL_DIRECT_FIELDS = [
+    "step", "loss", "velocity_mse", "source_nll_per_dimension", "weighted_source_nll",
+    "gradient_norm", "validation_loss", "validation_velocity_mse",
+    "validation_source_nll_per_dimension", "selection_score",
+]
 
 
 def metrics_path(output, fields=None):
@@ -900,6 +909,14 @@ def _load_snapshot_with_revision_audit(options, device):
             "source_and_adapter_hashes_identical": source_audit["status"] == "matched"}
     return LoadedTeacher(model, metadata, path_sampler=MetricPathSampler(
         geo, sigma=args["sigma"], ot_method=args["optimal_transport_method"]))
+
+
+def metric_validation_due(step, total, training):
+    """Opt-in dense early validation without changing the historical default."""
+    interval = (training.get("early_validate_every", 250)
+                if step <= training.get("early_validate_until", 0)
+                else training.get("validate_every", 1000))
+    return step == 1 or step == total or step % int(interval) == 0
 
 
 def _rng():
@@ -1120,11 +1137,14 @@ def load_reevaluation_resources(config, device, saved_identity):
 
 def _run_metric(config):
     from flow2pc.evaluation.metric_flow import evaluate
+    from flow2pc.utils.gpu_budget import apply_worker_memory_limit
 
     validate_config(config)
     is_mmfm = config.teacher["name"] == "mmfm"
     sample_batch = sample_mmfm_batch if is_mmfm else sample_mfm_batch
     training = config.training
+    monitor_source = "source_nll_weight" in training
+    source_weight = float(training.get("source_nll_weight", 0.0))
     if training.get("query_sampler", "method_path") == "teacher_ode":
         from functools import partial
         from flow2pc.distill.sampling import sample_teacher_ode_batch
@@ -1143,6 +1163,7 @@ def _run_metric(config):
         if name == "auto"
         else name
     )
+    memory_budget = apply_worker_memory_limit(str(device))
     output = Path(
         training.get(
             "output_dir",
@@ -1178,6 +1199,26 @@ def _run_metric(config):
     if training.get("selection_metric") in ("direct_w1", "direct_w2"):
         from flow2pc.distill.mfm_mmfm_direct_sampling import validation_protocol as direct_protocol
         validation_protocol = direct_protocol(data, teacher, training, config.evaluation)
+    source_rng = None
+    source_validation = None
+    source_density_protocol = None
+    train_source_pool = None
+    source_time = float(data.times[0])
+    if monitor_source:
+        train_source_pool = data.train_marginals[0].flatten(1)
+        val_source_pool = data.validation_marginals[0].flatten(1)
+        source_validation = source_validation_cells(train_source_pool, val_source_pool, training, seed)
+        source_rng = torch.Generator().manual_seed(seed + 30000)
+        source_density_protocol = {
+            "weight": source_weight,
+            "normalization": "mean negative log probability per state coordinate",
+            "coordinate_space": "saved teacher-input coordinates",
+            "model_time": source_time,
+            "time_index": 0,
+            "training_split": "train",
+            "validation_split": "validation" if training.get("source_nll_validation", True) else None,
+            "teacher_velocity_queries": "unchanged; independent source RNG stream",
+        }
     checkpoint = (
         torch.load(resume_path, map_location="cpu", weights_only=False)
         if resume_path
@@ -1191,6 +1232,8 @@ def _run_metric(config):
         raise ValueError("Resume student configuration differs from checkpoint")
     if checkpoint:
         validate_resume_training(checkpoint, training)
+        if monitor_source and checkpoint.get("source_density_protocol") != source_density_protocol:
+            raise ValueError("Resume source-density protocol changed; use a fresh output directory")
     model_config = (
         checkpoint["model_config"]
         if checkpoint
@@ -1203,25 +1246,48 @@ def _run_metric(config):
         initialize_snapshot_source(
             student, data.train_marginals[0], torch.Generator().manual_seed(seed + 20000)
         )
+    base_lr = float(training.get("lr", 0.001))
     optimizer = torch.optim.AdamW(
-        student.parameters(), lr=float(training.get("lr", 0.001))
+        student.parameters(), lr=base_lr
     )
+    total = int(training.get("steps", 20000))
+    lr_schedule = training.get("lr_schedule", "constant")
+    min_lr_ratio = float(training.get("min_lr_ratio", 0.0))
+    scheduler = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total, eta_min=base_lr * min_lr_ratio
+        )
+        if lr_schedule == "cosine"
+        else None
+    )
+    min_selection_step = int(training.get("min_selection_step", 1))
     start, best = 0, math.inf
     best_step = None
+    best_source_nll = None
     if checkpoint:
         student.load_state_dict(checkpoint["state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        if scheduler is not None:
+            if "scheduler_state_dict" not in checkpoint:
+                raise ValueError("Cosine-scheduled resume checkpoint is missing scheduler_state_dict")
+            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
         start, best = checkpoint["step"], checkpoint["best_validation_loss"]
         best_step = checkpoint.get("best_step")
         if training.get("selection_metric") in ("direct_w1", "direct_w2") and math.isfinite(best):
             if type(best_step) is not int or not 1 <= best_step <= start:
                 raise ValueError("Direct-W1 resume has invalid selected-checkpoint step")
         _restore_rng(checkpoint["rng"])
-    total = int(training.get("steps", 20000))
+        if monitor_source:
+            if "source_rng" not in checkpoint:
+                raise ValueError("Anchored resume checkpoint is missing its source RNG state")
+            source_rng.set_state(checkpoint["source_rng"].cpu())
+            best_source_nll = checkpoint.get("best_source_nll_per_dimension")
     if start >= total:
         raise ValueError("steps must exceed the resumed checkpoint step")
     output.mkdir(parents=True, exist_ok=True)
     (output / "checkpoints").mkdir(exist_ok=True)
+    if memory_budget is not None:
+        atomic_json(output / "worker_memory_budget.json", memory_budget)
     if checkpoint:
         restore_best_checkpoint(checkpoint, resume_path, output)
     manifest = {
@@ -1240,6 +1306,7 @@ def _run_metric(config):
                     "experiment": asdict(config),
                     "teacher_metadata": teacher.metadata,
                     "model_config": model_config,
+                    **({"source_density_protocol": source_density_protocol} if monitor_source else {}),
                 }
             ),
             indent=2,
@@ -1276,18 +1343,69 @@ def _run_metric(config):
                 "training_config": asdict(config),
                 "teacher_metadata": teacher.metadata,
                 "data_manifest": manifest,
+                **({"scheduler_state_dict": scheduler.state_dict()} if scheduler is not None else {}),
                 **({"best_step": best_step} if validation_protocol["selection"] in ("direct_w1", "direct_w2") else {}),
+                **({"source_rng": source_rng.get_state(),
+                    "source_density_protocol": source_density_protocol,
+                    "best_source_nll_per_dimension": best_source_nll} if monitor_source else {}),
             }, temporary)
 
-    metric_fields = METRIC_FIELDS
-    if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
-        metric_fields = DIRECT_FIELDS
+    is_direct_selection = validation_protocol["selection"] in ("direct_w1", "direct_w2")
+    if monitor_source:
+        metric_fields = SOURCE_NLL_DIRECT_FIELDS if is_direct_selection else SOURCE_NLL_METRIC_FIELDS
+    else:
+        metric_fields = DIRECT_FIELDS if is_direct_selection else METRIC_FIELDS
     log_path = metrics_path(output, metric_fields)
     needs_header = not log_path.exists() or log_path.stat().st_size == 0
     batch = int(training.get("batch_size", 128))
+    val_batch_size = int(training.get("validation_batch_size", batch))
     try:
         atomic_json(output / "status.json", {"status": "running"})
         if checkpoint is None:
+            if source_validation is not None:
+                initial_nll = validate_source_density(
+                    student, source_validation, source_time, val_batch_size
+                )
+                atomic_json(output / "source_density_initial.json", {
+                    "source_nll_per_dimension": initial_nll,
+                    "time_index": 0, "model_time": source_time,
+                    "source_split": "validation", "cell_count": len(source_validation),
+                    "coordinate_space": "saved teacher-input coordinates", "step": 0,
+                })
+                logger.log({"step": 0, "validation_source_nll_per_dimension": initial_nll})
+            elif monitor_source:
+                atomic_json(output / "source_density_initial.json", {
+                    "source_nll_per_dimension": None, "source_split": None,
+                    "time_index": 0, "model_time": source_time,
+                    "cell_count": 0, "step": 0,
+                    "reason": "Source-NLL validation explicitly disabled; no reserved source rows used",
+                })
+            if training.get("validate_initial", False):
+                initial_rng = _rng()
+                was_training = student.training
+                try:
+                    student.eval()
+                    initial_velocity = validate_metric(
+                        student, teacher, data, training, device, sample_batch)
+                    initial_score = initial_velocity
+                    if is_direct_selection:
+                        from flow2pc.distill.mfm_mmfm_direct_sampling import validate_direct
+                        initial_score, initial_direct = validate_direct(
+                            student, data, validation_protocol, device)
+                    else:
+                        initial_direct = None
+                    atomic_json(output / "validation_initial.json", {
+                        "step": 0, "eligible_for_selection": False,
+                        "selection_score": initial_score,
+                        "velocity_mse": initial_velocity,
+                        "protocol": validation_protocol,
+                        "direct_report": initial_direct,
+                    })
+                    logger.log({"step": 0, "selection_score": initial_score,
+                                "validation_velocity_mse": initial_velocity})
+                finally:
+                    _restore_rng(initial_rng)
+                    student.train(was_training)
             save("last.pt", 0)
         with log_path.open("a", newline="") as stream:
             writer = csv.DictWriter(
@@ -1300,9 +1418,26 @@ def _run_metric(config):
                 student.train()
                 optimizer.zero_grad(set_to_none=True)
                 query = sample_batch(teacher, data, batch, device)
-                velocity_loss = velocity_mse(student, teacher, query)
-                components = {"velocity_mse": velocity_loss.detach().item()}
-                loss = velocity_loss
+                if source_weight > 0:
+                    source_indices = torch.randint(
+                        len(train_source_pool), (batch,), generator=source_rng
+                    )
+                    source_batch = train_source_pool[source_indices]
+                    loss, velocity_loss, source_nll = anchored_velocity_loss(
+                        student, teacher, query,
+                        weight=source_weight, source=source_batch, model_time=source_time,
+                    )
+                    components = {
+                        "velocity_mse": float(velocity_loss.detach()),
+                        "source_nll_per_dimension": float(source_nll.detach()),
+                        "weighted_source_nll": source_weight * float(source_nll.detach()),
+                    }
+                else:
+                    velocity_loss = velocity_mse(student, teacher, query)
+                    components = {"velocity_mse": velocity_loss.detach().item()}
+                    if monitor_source:
+                        components.update(source_nll_per_dimension=None, weighted_source_nll=None)
+                    loss = velocity_loss
                 if not torch.isfinite(loss):
                     raise FloatingPointError("Nonfinite velocity distillation loss")
                 loss.backward()
@@ -1312,19 +1447,22 @@ def _run_metric(config):
                     error_if_nonfinite=True,
                 )
                 optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
                 validation = None
                 validation_velocity = None
+                validation_source_nll = None
                 selection_score = None
-                if (
-                    step == 1
-                    or step % int(training.get("validate_every", 1000)) == 0
-                    or step == total
-                ):
+                if metric_validation_due(step, total, training):
                     student.eval()
                     validation = validate_metric(student, teacher, data, training,
                                                  device, sample_batch)
                     validation_velocity = validation
                     selection_score = validation
+                    if source_validation is not None:
+                        validation_source_nll = validate_source_density(
+                            student, source_validation, source_time, val_batch_size
+                        )
                     if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
                         from flow2pc.distill.mfm_mmfm_direct_sampling import validate_direct
                         selection_score, direct_report = validate_direct(student, data, validation_protocol, device)
@@ -1343,9 +1481,11 @@ def _run_metric(config):
                             "protocol": validation_protocol,
                         })
                         logger.log({"selection_score": selection_score, "step": step})
-                    if selection_score < best:
+                    if step >= min_selection_step and selection_score < best:
                         best = selection_score
                         best_step = step
+                        if monitor_source:
+                            best_source_nll = validation_source_nll
                         save("best.pt", step)
                     if training.get("validation_population_metrics", True):
                         scope = validation_scope(data, training)
@@ -1369,13 +1509,16 @@ def _run_metric(config):
                         "gradient_norm": float(norm),
                         "validation_loss": validation,
                         "validation_velocity_mse": validation_velocity,
+                        "validation_source_nll_per_dimension": validation_source_nll,
                         "selection_score": selection_score,
                     }
                     writer.writerow({key: row.get(key) for key in metric_fields})
                     stream.flush()
                     logger.log({k: v for k, v in row.items() if v is not None})
                     print(
-                        f"step {step}/{total}: loss={loss.item():.6g}, validation={validation}",
+                        f"step {step}/{total}: loss={loss.item():.6g}, validation={validation}"
+                        + (f", selection={selection_score:.6g}" if selection_score is not None and is_direct_selection else "")
+                        + (f", val_source_nll={validation_source_nll:.6g}" if validation_source_nll is not None else ""),
                         flush=True,
                     )
                 if (
@@ -1406,6 +1549,8 @@ def _run_metric(config):
                 report = evaluate(student, teacher, data, config.evaluation, device, output)
                 report["protocol"]["student_selection"] = validation_protocol["selection"]
             report["selection_protocol"] = validation_protocol
+            if monitor_source:
+                report["source_density_protocol"] = source_density_protocol
             if validation_protocol["selection"] in ("teacher_rollout_metric", "student_ode_rollout_metric"):
                 from flow2pc.distill.rollout_validation import validate_rollout
                 student_score, student_points = validate_rollout(student, data, validation_protocol, device, batch)
@@ -1420,9 +1565,15 @@ def _run_metric(config):
             (output / "evaluation.json").write_text(
                 json.dumps(report, indent=2, allow_nan=False) + "\n"
             )
-        atomic_json(output / "status.json", {"status": "complete", "best_validation_loss": best,
-                                            "best_selection_score": best,
-                                            "selection_protocol": validation_protocol})
+        atomic_json(output / "status.json", {
+            "status": "complete",
+            "best_validation_loss": best,
+            "best_selection_score": best,
+            "selection_protocol": validation_protocol,
+            **({"source_nll_weight": source_weight,
+                "best_source_nll_per_dimension": best_source_nll,
+                "source_density_protocol": source_density_protocol} if monitor_source else {}),
+        })
     except BaseException as error:
         atomic_json(output / "status.json", {"status": "failed", "error": str(error)})
         logger.close(failed=True)
