@@ -22,6 +22,7 @@ from flow2pc.experiments.e2_1.metrics import (
     BackboneBundle,
     benchmark_marginal_queries,
     format_summary_table,
+    resolve_mask_mode,
 )
 from flow2pc.experiments.io import write_csv
 from flow2pc.experiments.selection import (
@@ -120,6 +121,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         indices = select_time_indices(dataset, settings)
         eval_model_times = [model_times_all[i] for i in indices]
         eval_physical_times = [physical_times_all[i] for i in indices]
+        effective_mask_mode = resolve_mask_mode(int(dataset.dim), settings["mask_mode"])
 
         real_data = RealHeldoutData(dataset, indices, settings["reference_split"])
         audit = [
@@ -143,6 +145,9 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 "query_batch_size": settings["query_batch_size"],
                 "mask_ratios": ",".join(str(r) for r in settings["mask_ratios"]),
                 "masks_per_ratio": settings["masks_per_ratio"],
+                "mask_mode_requested": settings["mask_mode"],
+                "mask_mode": effective_mask_mode,
+                "kde_bandwidth_count": settings["kde_bandwidth_count"],
                 "kde_bank_sizes": ",".join(str(m) for m in settings["kde_bank_sizes"]),
                 "device": exec_device,
                 "teacher_checkpoint": config["teacher"]["checkpoint"],
@@ -189,6 +194,8 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             physical_times=eval_physical_times,
             time_indices=indices,
             metadata={"experiment": "e2_1", "dataset": config["dataset"], "device": exec_device},
+            mask_mode=settings["mask_mode"],
+            kde_bandwidth_count=settings["kde_bandwidth_count"],
         )
 
         write_csv(output / "raw_records.csv", evaluation["raw"])
@@ -223,6 +230,19 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             "kde_bank_sizes": settings["kde_bank_sizes"],
             "mask_ratios": settings["mask_ratios"],
             "masks_per_ratio": settings["masks_per_ratio"],
+            "mask_mode_requested": settings["mask_mode"],
+            "mask_mode": effective_mask_mode,
+            "kde_bandwidth_count": settings["kde_bandwidth_count"],
+            "latency_note": (
+                "Latency = timed query loop on pre-generated teacher banks (warm). Cold latency adds "
+                "the timed teacher ODE sample-bank generation that KDE needs for each new t; "
+                "Flow2PC has no bank, so its cold and warm latency coincide. Cold latency amortizes "
+                "the bank over all (mask, point) queries at t. ODE bank per t (ms) = bank generation "
+                "time for one time point t (total over evaluated times / number of times), not "
+                "amortized. Time-to-first-batch (ms) = time from a query at a t with no cached bank "
+                "to the first answered batch: ODE bank per t + one query batch for KDE, one query "
+                "batch for Flow2PC."
+            ),
             "query_batch_size": settings["query_batch_size"],
             "warmup_iters": settings["warmup_iters"],
             "seeds": settings["seeds"],

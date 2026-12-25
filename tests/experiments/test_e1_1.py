@@ -95,7 +95,11 @@ def test_e1_1_config_allows_four_teachers_without_affecting_e3(tmp_path):
     resolved_eval = resolve_e1_1_config({})
     assert resolved_eval["seeds"] == [0, 1, 2, 3, 4]
     assert resolved_eval["n_samples"] == 0
-    assert resolved_eval["student_inference"] == "one_step"
+    assert resolved_eval["student_inference"] == "direct_pc"
+    with pytest.raises(ValueError, match="one_step is not implemented"):
+        resolve_e1_1_config({"student_inference": "one_step"})
+    with pytest.raises(ValueError, match="must be direct_pc"):
+        resolve_e1_1_config({"student_inference": "ode"})
 
     for method in ("mfm", "mmfm"):
         raw = {
@@ -129,7 +133,7 @@ def test_student_adapter_raw_nll_includes_preprocessing_jacobian():
         dim = 2
         preprocessing = {"shift": [1.5, -2.0], "scale": [2.0, 0.5]}
 
-    student = TimeDependentGaussianPC(dim=2, num_components=3, hidden_dim=8)
+    student = TimeDependentGaussianPC(dim=2, num_components=3)
     student.eval()
     adapter = Flow2PCStudentAdapter("alicfm", student, _DummyDataset(), batch_size=16)
 
@@ -146,3 +150,174 @@ def test_student_adapter_raw_nll_includes_preprocessing_jacobian():
         expected = student.log_prob(z, t_tensor).double() - torch.log(scale).sum()
     actual = adapter.log_prob(samples, 0.5)
     assert torch.allclose(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_e1_1_teacher_kde_config_defaults_and_validation():
+    assert resolve_e1_1_config({})["teacher_kde_bank_sizes"] == []
+    assert resolve_e1_1_config({"teacher_kde_bank_sizes": [1000, 10000]})["teacher_kde_bank_sizes"] == [
+        1000,
+        10000,
+    ]
+    for bad in ([10000, 1000], [1000, 1000], [1], [1.5], "1000"):
+        with pytest.raises(ValueError, match="teacher_kde_bank_sizes"):
+            resolve_e1_1_config({"teacher_kde_bank_sizes": bad})
+
+
+def test_teacher_kde_full_log_prob_matches_explicit_formula():
+    from flow2pc.experiments.e1_1.teacher_kde import kde_full_log_prob
+
+    gen = torch.Generator().manual_seed(0)
+    bank = torch.randn((50, 3), generator=gen, dtype=torch.float64) * torch.tensor([1.0, 3.0, 0.5])
+    x = torch.randn((7, 3), generator=gen, dtype=torch.float64)
+    m, d = bank.shape
+    h = m ** (-1.0 / (d + 4)) * (bank.std(dim=0, correction=1) + 1e-6)
+    z = (x[:, None, :] - bank[None, :, :]) / h
+    expected = (
+        torch.logsumexp(-0.5 * z.square().sum(-1), dim=-1)
+        - math.log(m)
+        - (0.5 * math.log(2.0 * math.pi) + torch.log(h)).sum()
+    )
+    # Chunking must not change the result.
+    actual = kde_full_log_prob(x, bank, chunk=3)
+    assert torch.allclose(actual, expected, atol=1e-10, rtol=1e-10)
+
+
+def test_teacher_kde_rows_score_same_real_rows_and_insert_after_teacher():
+    from flow2pc.experiments.e1_1.teacher_kde import (
+        evaluate_teacher_kde_nll,
+        format_kde_name,
+        merge_after_teacher,
+    )
+
+    dim = 2
+    calls = []
+
+    class _Teacher:
+        name = "MFM"
+
+        def sample(self, n, t, seed):
+            gen = torch.Generator().manual_seed(1000 * seed + n)
+            return torch.randn((n, dim), generator=gen, dtype=torch.float64)
+
+    def real_sampler(n, t, seed):
+        calls.append((n, t, seed))
+        gen = torch.Generator().manual_seed(seed)
+        return torch.randn((400, dim), generator=gen, dtype=torch.float64)
+
+    result = evaluate_teacher_kde_nll(
+        _Teacher(),
+        real_sampler,
+        [0.5],
+        [0, 1, 2],
+        [200, 5000],
+        n_samples=0,
+        physical_times=[3.0],
+        time_indices=[1],
+        source_pool_size=300,
+    )
+    assert format_kde_name("MFM", 1000) == "MFM + KDE (1k)"
+    assert [r["Method"] for r in result["table"]] == ["MFM + KDE (200)", "MFM + KDE (5k)"]
+    assert all(r["W1 ↓"] == EM_DASH and r["W2 ↓"] == EM_DASH for r in result["table"])
+    assert calls == [(0, 0.5, 0), (0, 0.5, 1), (0, 0.5, 2)]
+    assert {r["kde_max_unique_initial_states"] for r in result["per_seed"]} == {200, 300}
+
+    # Teacher and real data share N(0, I): KDE NLL approaches the true entropy D/2*log(2*pi*e).
+    entropy = 0.5 * dim * math.log(2.0 * math.pi * math.e)
+    big = [r for r in result["summary"] if r["kde_bank_size"] == 5000][0]
+    assert abs(big["nll_mean"] - entropy) < 0.25
+
+    base_table = [{"Method": "MFM"}, {"Method": "MFM + Flow2PC"}]
+    merged = merge_after_teacher(base_table, result["table"], "MFM", "Method")
+    assert [r["Method"] for r in merged] == [
+        "MFM",
+        "MFM + KDE (200)",
+        "MFM + KDE (5k)",
+        "MFM + Flow2PC",
+    ]
+    assert format_summary_table(merged).count("\n") == 5
+
+
+class _ExactGaussianStudent:
+    """Deterministic exact density; samples depend on the seed."""
+
+    name = "MFM + Flow2PC"
+
+    def sample(self, n, t, seed):
+        gen = torch.Generator().manual_seed(100 + seed)
+        return torch.randn((n, 2), generator=gen, dtype=torch.float64)
+
+    def log_prob(self, x, t):
+        return -0.5 * x.square().sum(dim=-1) - math.log(2.0 * math.pi)
+
+
+class _NoDensityTeacher:
+    name = "MFM"
+
+    def sample(self, n, t, seed):
+        gen = torch.Generator().manual_seed(200 + seed)
+        return torch.randn((n, 2), generator=gen, dtype=torch.float64)
+
+    def log_prob(self, x, t):
+        return None
+
+
+def test_seed_invariant_real_rows_report_nll_without_std():
+    pool = torch.randn((64, 2), generator=torch.Generator().manual_seed(7), dtype=torch.float64)
+
+    def fixed_real(n, t, seed):
+        return pool.clone()
+
+    result = evaluate_models(
+        [_NoDensityTeacher(), _ExactGaussianStudent()],
+        fixed_real,
+        [0.25, 0.75],
+        seeds=[0, 1, 2],
+        n_samples=0,
+        time_indices=[1, 2],
+    )
+    student = [r for r in result["summary"] if r["method"] == "MFM + Flow2PC"][0]
+    assert student["nll_seed_invariant"] is True
+    assert student["nll_std"] is None
+    assert student["nll_mean"] is not None and "±" not in student["nll_formatted"]
+    assert student["nll_formatted"] == f"{student['nll_mean']:.4f}"
+    # W1/W2 keep their (model-sampling) seed std.
+    assert student["w1_std"] is not None and "±" in student["w1_formatted"]
+    teacher = [r for r in result["summary"] if r["method"] == "MFM"][0]
+    assert teacher["nll_formatted"] == EM_DASH
+    assert all(r["nll_seed_invariant"] for r in result["by_time"])
+    student_by_time = [r for r in result["by_time"] if r["method"] == "MFM + Flow2PC"]
+    assert all(r["nll_std"] is None and "±" not in r["nll_formatted"] for r in student_by_time)
+    table = {r["Method"]: r for r in result["table"]}
+    assert "±" not in table["MFM + Flow2PC"]["NLL ↓"]
+
+
+def test_resampled_real_rows_keep_nll_std():
+    def varying_real(n, t, seed):
+        gen = torch.Generator().manual_seed(seed)
+        return torch.randn((64, 2), generator=gen, dtype=torch.float64)
+
+    result = evaluate_models(
+        [_ExactGaussianStudent()],
+        varying_real,
+        [0.5],
+        seeds=[0, 1, 2],
+        n_samples=64,
+    )
+    student = result["summary"][0]
+    assert student["nll_seed_invariant"] is False
+    assert student["nll_std"] is not None and student["nll_std"] > 0
+    assert "±" in student["nll_formatted"]
+
+
+def test_teacher_initial_sampling_audit_matches_pool_size():
+    from flow2pc.experiments.e1_1.adapters import ODETeacherAdapter
+
+    adapter = ODETeacherAdapter.__new__(ODETeacherAdapter)
+    adapter.source_pool = torch.zeros((10, 2))
+    assert adapter.initial_sampling(10) == "without_replacement"
+    assert adapter.initial_sampling(11) == "with_replacement"
+    # _initial_batch follows the same rule: no duplicates when the pool suffices.
+    adapter.source_pool = torch.arange(10, dtype=torch.float64)[:, None]
+    batch = adapter._initial_batch(10, 0.5, 0)
+    assert len(torch.unique(batch)) == 10
+    assert len(adapter._initial_batch(25, 0.5, 0)) == 25

@@ -10,6 +10,7 @@ on held-out real observations X_real(t):
 from __future__ import annotations
 
 import gc
+import itertools
 import math
 import time
 from dataclasses import dataclass
@@ -28,8 +29,17 @@ TABLE_COLUMNS = (
     "Marginal NLL ↓",
     "Latency (ms/q) ↓",
     "Speedup ↑",
+    "Cold latency (ms/q) ↓",
+    "Cold speedup ↑",
+    "ODE bank per t (ms) ↓",
+    "Time-to-first-batch (ms) ↓",
+    "Time-to-first-batch speedup ↑",
     "Peak VRAM (GB) ↓",
 )
+MASK_MODES = ("random", "exhaustive", "auto")
+KDE_BANDWIDTH_COUNTS = ("nominal", "unique")
+MAX_EXHAUSTIVE_MASKS = 100_000
+AUTO_EXHAUSTIVE_MAX_DIM = 5
 
 
 @runtime_checkable
@@ -121,7 +131,7 @@ def format_mean_std(
 
 
 def format_summary_table(table_rows: Sequence[dict]) -> str:
-    """Format the 5-column E2.1 Table 3 summary in GitHub-flavored Markdown."""
+    """Format the E2.1 Table 3 summary (`TABLE_COLUMNS`) in GitHub-flavored Markdown."""
     headers = list(TABLE_COLUMNS)
     rows = [[str(row.get(col, EM_DASH)) for col in headers] for row in table_rows]
     widths = [
@@ -137,17 +147,43 @@ def format_summary_table(table_rows: Sequence[dict]) -> str:
     return "\n".join([header_line, sep_line, *body_lines])
 
 
+def observed_count(dim: int, ratio: float) -> int:
+    """|O| = clip(round(r * D), 1, D - 1) for D >= 2 (Python banker's rounding), 1 for D == 1."""
+    if dim == 1:
+        return 1
+    return max(1, min(dim - 1, int(round(float(ratio) * dim))))
+
+
+def resolve_mask_mode(dim: int, mode: str) -> str:
+    """Use all masks through 5D and seeded random masks above 5D in auto mode."""
+    if type(dim) is not int or dim < 1:
+        raise ValueError(f"dim must be a positive integer, got {dim!r}")
+    if mode not in MASK_MODES:
+        raise ValueError(f"mask mode must be one of {MASK_MODES}, got {mode!r}")
+    if mode == "auto":
+        return "exhaustive" if dim <= AUTO_EXHAUSTIVE_MAX_DIM else "random"
+    return mode
+
+
 def generate_observation_masks(
     dim: int,
     ratios: Sequence[float] = (0.25, 0.50, 0.75),
     masks_per_ratio: int = 5,
     seed: int = 0,
+    *,
+    mode: str = "random",
 ) -> list[tuple[float, torch.Tensor]]:
     """Generate deterministic binary observation masks O subset {0, ..., D-1}.
 
-    For D >= 2, each ratio r in `ratios` produces `masks_per_ratio` random masks
-    with |O| = clip(round(r * D), 1, D - 1) observed coordinates (so both O and
-    hidden U = {0, ..., D-1} \\ O are nonempty). For D == 1, |O| = 1.
+    For D >= 2, each ratio r in `ratios` maps to |O| = clip(round(r * D), 1, D - 1)
+    observed coordinates (so both O and hidden U = {0, ..., D-1} \\ O are nonempty).
+    For D == 1, |O| = 1.
+
+    - `mode="random"` (historical default): `masks_per_ratio` random masks per ratio.
+    - `mode="exhaustive"`: every one of the C(D, |O|) subsets, independent of `seed` and
+      `masks_per_ratio`. Ratios whose |O| repeats an earlier ratio's |O| are dropped, so
+      each reported ratio is a distinct query type (e.g. D=2 keeps a single ratio).
+    - `mode="auto"`: exhaustive through D=5; random above D=5.
     """
     if type(dim) is not int or dim < 1:
         raise ValueError(f"dim must be a positive integer, got {dim!r}")
@@ -155,16 +191,36 @@ def generate_observation_masks(
         raise ValueError(f"masks_per_ratio must be a positive integer, got {masks_per_ratio!r}")
     if not ratios:
         raise ValueError("ratios must be nonempty")
+    mode = resolve_mask_mode(dim, mode)
 
     masks: list[tuple[float, torch.Tensor]] = []
+    if mode == "exhaustive":
+        used_counts: set[int] = set()
+        for raw_ratio in ratios:
+            ratio = float(raw_ratio)
+            if not (0.0 < ratio <= 1.0):
+                raise ValueError(f"Observation mask ratio must lie in (0, 1], got {ratio!r}")
+            n_obs = observed_count(dim, ratio)
+            if n_obs in used_counts:
+                continue
+            n_subsets = math.comb(dim, n_obs)
+            if len(masks) + n_subsets > MAX_EXHAUSTIVE_MASKS:
+                raise ValueError(
+                    f"Exhaustive observation masks exceed {MAX_EXHAUSTIVE_MASKS} for D={dim}; "
+                    "use random mask mode or restrict the evaluated datasets"
+                )
+            used_counts.add(n_obs)
+            for chosen in itertools.combinations(range(dim), n_obs):
+                mask = torch.zeros(dim, dtype=torch.bool)
+                mask[list(chosen)] = True
+                masks.append((ratio, mask))
+        return masks
+
     for ratio_idx, raw_ratio in enumerate(ratios):
         ratio = float(raw_ratio)
         if not (0.0 < ratio <= 1.0):
             raise ValueError(f"Observation mask ratio must lie in (0, 1], got {ratio!r}")
-        if dim == 1:
-            n_obs = 1
-        else:
-            n_obs = max(1, min(dim - 1, int(round(ratio * dim))))
+        n_obs = observed_count(dim, ratio)
         max_unique = math.comb(dim, n_obs)
         rng = np.random.default_rng(
             np.random.SeedSequence([int(seed), int(round(ratio * 10_000)), ratio_idx, 2101])
@@ -185,10 +241,16 @@ def generate_observation_masks(
     return masks
 
 
+def count_unique_rows(sample_bank: torch.Tensor) -> int:
+    """Number of distinct rows in a sample bank (deterministic ODE banks repeat reused sources)."""
+    return int(torch.unique(sample_bank.detach(), dim=0).shape[0])
+
+
 def _kde_single_mask(
     x: torch.Tensor,
     sample_bank: torch.Tensor,
     mask_1d: torch.Tensor,
+    bandwidth_count: int | None = None,
 ) -> torch.Tensor:
     x_obs = x[:, mask_1d]
     s_obs = sample_bank[:, mask_1d]
@@ -200,7 +262,12 @@ def _kde_single_mask(
 
     corr = 1 if m_count > 1 else 0
     sigma = s_obs.std(dim=0, correction=corr) + 1e-6
-    scott_factor = float(m_count) ** (-1.0 / float(obs_dim + 4))
+    # Scott's factor uses the nominal bank size M unless an effective sample count is given
+    # (e.g. the number of distinct bank rows when M exceeds the teacher source pool).
+    n_bw = m_count if bandwidth_count is None else int(bandwidth_count)
+    if n_bw < 1:
+        raise ValueError("bandwidth_count must be >= 1")
+    scott_factor = float(n_bw) ** (-1.0 / float(obs_dim + 4))
     h = scott_factor * sigma  # [|O|]
 
     x_scaled = x_obs / h
@@ -220,11 +287,14 @@ def kde_marginal_log_prob(
     x: torch.Tensor,
     sample_bank: torch.Tensor,
     mask: torch.Tensor,
+    *,
+    bandwidth_count: int | None = None,
 ) -> torch.Tensor:
     """Evaluate marginalized Gaussian KDE log-density log p_hat_t(x_O) on GPU/CPU.
 
     Uses per-dimension Scott's rule bandwidth on the sliced bank S_O:
-        h_d = M^(-1 / (|O| + 4)) * (std(S_O[:, d]) + 1e-6)
+        h_d = n^(-1 / (|O| + 4)) * (std(S_O[:, d]) + 1e-6)
+    with n = M (default) or n = `bandwidth_count` (effective distinct-sample count).
     and numerically stable `torch.logsumexp`:
         log p_hat(x_O) = -log M - sum_{d in O} log(sqrt(2*pi) * h_d)
                          + logsumexp_j( -0.5 * sum_{d in O} ((x_d - s_{j,d}) / h_d)^2 )
@@ -246,16 +316,16 @@ def kde_marginal_log_prob(
             raise ValueError(
                 f"Mask length {mask_bool.shape[0]} does not match dimension {x.shape[1]}"
             )
-        return _kde_single_mask(x, sample_bank, mask_bool)
+        return _kde_single_mask(x, sample_bank, mask_bool, bandwidth_count)
 
     if mask_bool.ndim == 2 and mask_bool.shape == x.shape:
         if torch.equal(mask_bool, mask_bool[0:1].expand_as(mask_bool)):
-            return _kde_single_mask(x, sample_bank, mask_bool[0])
+            return _kde_single_mask(x, sample_bank, mask_bool[0], bandwidth_count)
         out = x.new_empty(len(x))
         unique_masks, inverse = torch.unique(mask_bool, dim=0, return_inverse=True)
         for idx in range(len(unique_masks)):
             rows = inverse == idx
-            out[rows] = _kde_single_mask(x[rows], sample_bank, unique_masks[idx])
+            out[rows] = _kde_single_mask(x[rows], sample_bank, unique_masks[idx], bandwidth_count)
         return out
 
     raise ValueError(
@@ -400,8 +470,25 @@ def benchmark_marginal_queries(
     time_indices: Sequence[int] | None = None,
     release_teachers_after_sampling: bool = True,
     metadata: dict | None = None,
+    mask_mode: str = "random",
+    kde_bandwidth_count: str = "nominal",
 ) -> dict[str, list[dict]]:
-    """Run E2.1 Marginal Query Efficiency evaluation across backbones, times, ratios, and seeds."""
+    """Run E2.1 Marginal Query Efficiency evaluation across backbones, times, ratios, and seeds.
+
+    Latency is reported twice:
+      - warm (`latency_ms_per_query`): query loop only, teacher sample banks pre-generated;
+      - cold (`cold_latency_ms_per_query`): query loop plus the timed teacher ODE sample-bank
+        generation that a KDE baseline needs for every new time t (Flow2PC needs none).
+        The bank cost is amortized over every (mask, point) query at t, so it depends on the
+        query workload; it is therefore also reported unamortized:
+      - `bank_generation_ms_per_time`: ODE bank generation time for one time point t
+        (total over evaluated times / number of times; KDE needs a separate bank per t);
+      - time-to-first-batch (`time_to_first_batch_ms`): a query arrives at a t with no cached
+        bank; KDE must generate the ODE bank for that t and then answer one query batch of
+        `query_batch_size` points, Flow2PC answers the batch directly.
+    `kde_bandwidth_count="unique"` sets Scott's factor from the number of distinct bank rows
+    instead of the nominal M (banks larger than the teacher source pool repeat states).
+    """
     if not bundles:
         raise ValueError("bundles must be nonempty")
     if not times:
@@ -418,6 +505,10 @@ def benchmark_marginal_queries(
         raise ValueError("physical_times must match times length")
     if time_indices is not None and len(time_indices) != len(times):
         raise ValueError("time_indices must match times length")
+    if mask_mode not in MASK_MODES:
+        raise ValueError(f"mask_mode must be one of {MASK_MODES}")
+    if kde_bandwidth_count not in KDE_BANDWIDTH_COUNTS:
+        raise ValueError(f"kde_bandwidth_count must be one of {KDE_BANDWIDTH_COUNTS}")
 
     target_device = torch.device(device)
     is_cuda = target_device.type == "cuda"
@@ -446,6 +537,7 @@ def benchmark_marginal_queries(
                 )
             real_cache[(pos, seed_int)] = x_real
     assert dim is not None
+    mask_mode = resolve_mask_mode(dim, mask_mode)
 
     # 2. Pre-generate shared binary masks O per seed across ratios.
     masks_by_seed: dict[int, list[tuple[float, list[torch.Tensor]]]] = {}
@@ -455,15 +547,22 @@ def benchmark_marginal_queries(
             ratios=ratios,
             masks_per_ratio=int(masks_per_ratio),
             seed=seed_int,
+            mode=mask_mode,
         )
         grouped: list[tuple[float, list[torch.Tensor]]] = []
         for r in ratios:
             r_masks = [m for mr, m in flat_masks if abs(mr - r) <= 1e-12]
-            grouped.append((r, r_masks))
+            if r_masks:
+                grouped.append((r, r_masks))
         masks_by_seed[seed_int] = grouped
+    # Exhaustive mode drops ratios that repeat an earlier |O|; keep only realized ratios.
+    ratios = [r for r, _ in masks_by_seed[seed_list[0]]]
 
     raw_rows: list[dict] = []
     method_order: list[tuple[str, str]] = []
+    # Timed teacher sample-bank generation (ms) and distinct-row counts per (backbone, t, seed, M).
+    bank_ms: dict[tuple[str, int, int, int], float] = {}
+    bank_unique: dict[tuple[str, int, int, int], int] = {}
 
     # Park all students on CPU upfront so they do not occupy GPU VRAM during KDE runs.
     for bundle in bundles:
@@ -480,13 +579,22 @@ def benchmark_marginal_queries(
             method_order.append((backbone, kde_names[m]))
         method_order.append((backbone, student_name))
 
-        # Phase 1 (Untimed): Pre-generate Teacher sample banks for this backbone, store on CPU.
+        # Phase 1 (separately timed): pre-generate Teacher sample banks, store on CPU.
+        # One untimed warm-up draw with an unused (n, seed) key absorbs CUDA/kernel start-up
+        # without populating the adapter cache for the timed (M, t, seed) keys.
+        _ = bundle.teacher.sample(2, float(times[0]), 2**32 - 1)
         banks_cpu: dict[tuple[int, int, int], torch.Tensor] = {}
         for pos, t in enumerate(times):
             t_float = float(t)
             for seed_int in seed_list:
                 for m_size in bank_sizes:
+                    if is_cuda:
+                        torch.cuda.synchronize(target_device)
+                    t_bank = time.perf_counter()
                     bank = bundle.teacher.sample(m_size, t_float, seed_int)
+                    if is_cuda:
+                        torch.cuda.synchronize(target_device)
+                    bank_ms[(backbone, pos, seed_int, m_size)] = (time.perf_counter() - t_bank) * 1000.0
                     bank_clean = _as_clean_2d_cpu(
                         bank,
                         dtype,
@@ -498,6 +606,7 @@ def benchmark_marginal_queries(
                             f"expected {(m_size, dim)}"
                         )
                     banks_cpu[(pos, seed_int, m_size)] = bank_clean
+                    bank_unique[(backbone, pos, seed_int, m_size)] = count_unique_rows(bank_clean)
 
         if release_teachers_after_sampling:
             _release_teacher_gpu(bundle.teacher, is_cuda)
@@ -525,8 +634,15 @@ def benchmark_marginal_queries(
                         for r, m_list in masks_by_seed[seed_int]
                     ]
 
+                    bw_count = (
+                        bank_unique[(backbone, pos, seed_int, m_size)]
+                        if kde_bandwidth_count == "unique"
+                        else None
+                    )
                     ratio_stats = _benchmark_single_method_at_time(
-                        lambda xb, mb, _bank=bank_gpu: kde_marginal_log_prob(xb, _bank, mb),
+                        lambda xb, mb, _bank=bank_gpu, _bw=bw_count: kde_marginal_log_prob(
+                            xb, _bank, mb, bandwidth_count=_bw
+                        ),
                         x_real_gpu,
                         masks_gpu,
                         query_batch_size=query_batch_size,
@@ -542,6 +658,8 @@ def benchmark_marginal_queries(
                                 "method": m_name,
                                 "method_kind": f"kde_{m_size}",
                                 "bank_size": m_size,
+                                "bank_unique_rows": bank_unique[(backbone, pos, seed_int, m_size)],
+                                "kde_bandwidth_count": kde_bandwidth_count,
                                 "query_batch_size": int(query_batch_size),
                                 "state_dim": dim,
                                 "time_index": t_idx,
@@ -619,6 +737,8 @@ def benchmark_marginal_queries(
     # 3. Aggregate per-(method, seed), compute Speedup vs `{backbone} + KDE (max_M)`, then summarize.
     per_seed_summary: list[dict] = []
     ref_latency_lookup: dict[tuple[str, int], float] = {}
+    ref_cold_lookup: dict[tuple[str, int], float] = {}
+    ref_ttfb_lookup: dict[tuple[str, int], float] = {}
 
     for backbone, method_name in method_order:
         for seed_int in seed_list:
@@ -632,8 +752,24 @@ def benchmark_marginal_queries(
             total_batches = int(sum(r["n_batches_queried"] for r in group))
             lat_q = total_ms / float(total_pts)
             lat_b = total_ms / float(total_batches)
+            m_size = int(group[0]["bank_size"])
+            gen_ms = (
+                float(sum(bank_ms[(backbone, pos, seed_int, m_size)] for pos in range(len(times))))
+                if m_size > 0
+                else 0.0
+            )
+            cold_lat_q = (total_ms + gen_ms) / float(total_pts)
+            gen_ms_per_t = gen_ms / float(len(times))
+            ttfb_ms = gen_ms_per_t + lat_b
+            unique_rows = (
+                float(np.mean([bank_unique[(backbone, pos, seed_int, m_size)] for pos in range(len(times))]))
+                if m_size > 0
+                else None
+            )
             if method_name == format_kde_method_name(backbone, ref_bank_size):
                 ref_latency_lookup[(backbone, seed_int)] = lat_q
+                ref_cold_lookup[(backbone, seed_int)] = cold_lat_q
+                ref_ttfb_lookup[(backbone, seed_int)] = ttfb_ms
             per_seed_summary.append(
                 {
                     **extra,
@@ -650,6 +786,11 @@ def benchmark_marginal_queries(
                     "marginal_nll": float(np.mean([r["marginal_nll"] for r in group])),
                     "latency_ms_per_query": lat_q,
                     "latency_ms_per_batch": lat_b,
+                    "bank_generation_ms": gen_ms,
+                    "cold_latency_ms_per_query": cold_lat_q,
+                    "bank_generation_ms_per_time": gen_ms_per_t,
+                    "time_to_first_batch_ms": ttfb_ms,
+                    "bank_unique_rows": unique_rows,
                     "peak_vram_gb": float(max(r["peak_vram_gb"] for r in group)),
                 }
             )
@@ -658,6 +799,12 @@ def benchmark_marginal_queries(
         ref_lat = ref_latency_lookup[(row["backbone"], row["seed"])]
         cur_lat = row["latency_ms_per_query"]
         row["speedup"] = float(ref_lat / cur_lat) if cur_lat > 0.0 else None
+        ref_cold = ref_cold_lookup[(row["backbone"], row["seed"])]
+        cur_cold = row["cold_latency_ms_per_query"]
+        row["cold_speedup"] = float(ref_cold / cur_cold) if cur_cold > 0.0 else None
+        ref_ttfb = ref_ttfb_lookup[(row["backbone"], row["seed"])]
+        cur_ttfb = row["time_to_first_batch_ms"]
+        row["time_to_first_batch_speedup"] = float(ref_ttfb / cur_ttfb) if cur_ttfb > 0.0 else None
 
     # Enrich granular raw_rows with per-(backbone, seed, time, ratio) speedup as well.
     raw_ref_lookup = {
@@ -742,6 +889,7 @@ def benchmark_marginal_queries(
         t_idx = int(time_indices[pos]) if time_indices is not None else pos
         for backbone, method_name in method_order:
             per_seed_t_nll, per_seed_t_lat, per_seed_t_spd, per_seed_t_vram = [], [], [], []
+            per_seed_t_bank: list[float] = []
             for seed_int in seed_list:
                 sub = [
                     x
@@ -770,7 +918,12 @@ def benchmark_marginal_queries(
                 if lat_s > 0.0:
                     per_seed_t_spd.append(ref_lat_s / lat_s)
                 per_seed_t_vram.append(float(max(x["peak_vram_gb"] for x in sub)))
+                m_size_t = int(sub[0]["bank_size"])
+                per_seed_t_bank.append(
+                    bank_ms[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
+                )
             nll_m, nll_s = _mean_std(per_seed_t_nll, ddof=std_ddof)
+            bank_t_m, bank_t_s = _mean_std(per_seed_t_bank, ddof=std_ddof)
             lat_m, lat_s = _mean_std(per_seed_t_lat, ddof=std_ddof)
             spd_m, spd_s = _mean_std(per_seed_t_spd, ddof=std_ddof)
             vram_m, vram_s = _mean_std(per_seed_t_vram, ddof=std_ddof)
@@ -793,6 +946,9 @@ def benchmark_marginal_queries(
                     "speedup_mean": spd_m,
                     "speedup_std": spd_s,
                     "speedup_formatted": format_mean_std(spd_m, spd_s, precision=2, suffix="×"),
+                    "bank_generation_ms_mean": bank_t_m,
+                    "bank_generation_ms_std": bank_t_s,
+                    "bank_generation_ms_formatted": format_mean_std(bank_t_m, bank_t_s, precision=2),
                     "peak_vram_gb_mean": vram_m,
                     "peak_vram_gb_std": vram_s,
                     "peak_vram_gb_formatted": format_mean_std(vram_m, vram_s, precision=4),
@@ -813,6 +969,17 @@ def benchmark_marginal_queries(
         lat_b_m, lat_b_s = _mean_std([r["latency_ms_per_batch"] for r in group], ddof=std_ddof)
         spd_m, spd_s = _mean_std([r["speedup"] for r in group], ddof=std_ddof)
         vram_m, vram_s = _mean_std([r["peak_vram_gb"] for r in group], ddof=std_ddof)
+        cold_m, cold_s = _mean_std([r["cold_latency_ms_per_query"] for r in group], ddof=std_ddof)
+        cspd_m, cspd_s = _mean_std([r["cold_speedup"] for r in group], ddof=std_ddof)
+        gen_m, gen_s = _mean_std([r["bank_generation_ms"] for r in group], ddof=std_ddof)
+        gen_t_m, gen_t_s = _mean_std(
+            [r["bank_generation_ms_per_time"] for r in group], ddof=std_ddof
+        )
+        ttfb_m, ttfb_s = _mean_std([r["time_to_first_batch_ms"] for r in group], ddof=std_ddof)
+        ttfb_spd_m, ttfb_spd_s = _mean_std(
+            [r["time_to_first_batch_speedup"] for r in group], ddof=std_ddof
+        )
+        uniq_m, _ = _mean_std([r["bank_unique_rows"] for r in group], ddof=std_ddof)
 
         ref_group = [
             r
@@ -832,6 +999,11 @@ def benchmark_marginal_queries(
         lat_b_fmt = format_mean_std(lat_b_m, lat_b_s, precision=4)
         spd_fmt = format_mean_std(spd_m, spd_s, precision=2, suffix="×")
         vram_fmt = format_mean_std(vram_m, vram_s, precision=4)
+        cold_fmt = format_mean_std(cold_m, cold_s, precision=4)
+        cspd_fmt = format_mean_std(cspd_m, cspd_s, precision=2, suffix="×")
+        gen_t_fmt = format_mean_std(gen_t_m, gen_t_s, precision=2)
+        ttfb_fmt = format_mean_std(ttfb_m, ttfb_s, precision=2)
+        ttfb_spd_fmt = format_mean_std(ttfb_spd_m, ttfb_spd_s, precision=2, suffix="×")
 
         summary_rows.append(
             {
@@ -857,6 +1029,26 @@ def benchmark_marginal_queries(
                 "speedup_std": spd_s,
                 "speedup_ratio_of_means": ratio_of_means,
                 "speedup_formatted": spd_fmt,
+                "bank_generation_ms_mean": gen_m,
+                "bank_generation_ms_std": gen_s,
+                "cold_latency_ms_per_query_mean": cold_m,
+                "cold_latency_ms_per_query_std": cold_s,
+                "cold_latency_ms_per_query_formatted": cold_fmt,
+                "cold_speedup_mean": cspd_m,
+                "cold_speedup_std": cspd_s,
+                "cold_speedup_formatted": cspd_fmt,
+                "bank_generation_ms_per_time_mean": gen_t_m,
+                "bank_generation_ms_per_time_std": gen_t_s,
+                "bank_generation_ms_per_time_formatted": gen_t_fmt,
+                "time_to_first_batch_ms_mean": ttfb_m,
+                "time_to_first_batch_ms_std": ttfb_s,
+                "time_to_first_batch_ms_formatted": ttfb_fmt,
+                "time_to_first_batch_speedup_mean": ttfb_spd_m,
+                "time_to_first_batch_speedup_std": ttfb_spd_s,
+                "time_to_first_batch_speedup_formatted": ttfb_spd_fmt,
+                "bank_unique_rows_mean": uniq_m,
+                "mask_mode": mask_mode,
+                "kde_bandwidth_count": kde_bandwidth_count,
                 "peak_vram_gb_mean": vram_m,
                 "peak_vram_gb_std": vram_s,
                 "peak_vram_gb_formatted": vram_fmt,
@@ -868,6 +1060,11 @@ def benchmark_marginal_queries(
                 "Marginal NLL ↓": nll_fmt,
                 "Latency (ms/q) ↓": lat_q_fmt,
                 "Speedup ↑": spd_fmt,
+                "Cold latency (ms/q) ↓": cold_fmt,
+                "Cold speedup ↑": cspd_fmt,
+                "ODE bank per t (ms) ↓": gen_t_fmt,
+                "Time-to-first-batch (ms) ↓": ttfb_fmt,
+                "Time-to-first-batch speedup ↑": ttfb_spd_fmt,
                 "Peak VRAM (GB) ↓": vram_fmt,
             }
         )

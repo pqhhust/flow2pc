@@ -136,6 +136,23 @@ def format_mean_std(mean: float | None, std: float | None, precision: int = 4) -
     return f"{mean:.{precision}f} ± {std_val:.{precision}f}"
 
 
+def format_point(mean: float | None, precision: int = 4) -> str:
+    """Format a deterministic value without a (meaningless) `± 0` seed std."""
+    if mean is None:
+        return EM_DASH
+    return f"{mean:.{precision}f}"
+
+
+def _nll_stats(
+    values: Sequence[float | None], ddof: int, seed_invariant: bool
+) -> tuple[float | None, float | None, str]:
+    """NLL mean/std/formatted; no std when every seed scores the identical X_real rows."""
+    mean, std = _mean_std(values, ddof=ddof)
+    if seed_invariant:
+        return mean, None, format_point(mean)
+    return mean, std, format_mean_std(mean, std)
+
+
 def evaluate_models(
     models: Sequence[MarginalModel],
     real_sampler: Callable[[int, float, int], torch.Tensor],
@@ -155,6 +172,12 @@ def evaluate_models(
     size `N_eff` (equal to `n_samples` when `n_samples > 0` and enough real points
     exist, or all real points when `n_samples == 0`). Each model then draws the
     exact same count `N_eff` via `model.sample(N_eff, t, seed)`.
+
+    If `X_real(t)` is identical for every seed (e.g. `n_samples == 0`, all real
+    points), an exact deterministic `log_prob` gives the same NLL for every seed, so
+    the across-seed std is structurally zero. Such NLLs are reported without `±`
+    (`nll_std = None`, `nll_seed_invariant = True`). W1/W2 keep their seed std, which
+    reflects only model-side sampling in that case.
     """
     if not models:
         raise ValueError("models must be nonempty")
@@ -169,11 +192,15 @@ def evaluate_models(
 
     extra = dict(metadata or {})
     per_seed_rows: list[dict] = []
+    # time_index -> whether every seed drew the identical X_real(t) rows.
+    real_seed_invariant: dict[int, bool] = {}
 
     for pos, t in enumerate(times):
         t_float = float(t)
         t_phys = float(physical_times[pos]) if physical_times is not None else t_float
         t_idx = int(time_indices[pos]) if time_indices is not None else pos
+        first_real: torch.Tensor | None = None
+        invariant = True
         for seed in seeds:
             seed_int = int(seed)
             x_real = real_sampler(int(n_samples), t_float, seed_int)
@@ -183,6 +210,12 @@ def evaluate_models(
             n_eff = int(len(x_real_t))
             if n_eff < 1:
                 raise ValueError(f"Empty real population at time {t_float}, seed {seed_int}")
+            if first_real is None:
+                first_real = x_real_t
+            elif invariant and not (
+                first_real.shape == x_real_t.shape and torch.equal(first_real, x_real_t)
+            ):
+                invariant = False
 
             for model in models:
                 x_gen = model.sample(n_eff, t_float, seed_int)
@@ -212,7 +245,9 @@ def evaluate_models(
                         "nll": nll,
                     }
                 )
+        real_seed_invariant[t_idx] = invariant
 
+    all_real_seed_invariant = all(real_seed_invariant.values())
     model_order = [m.name for m in models]
     by_time_rows: list[dict] = []
     for pos, t in enumerate(times):
@@ -226,7 +261,9 @@ def evaluate_models(
             ]
             w1_m, w1_s = _mean_std([r["w1"] for r in group], ddof=std_ddof)
             w2_m, w2_s = _mean_std([r["w2"] for r in group], ddof=std_ddof)
-            nll_m, nll_s = _mean_std([r["nll"] for r in group], ddof=std_ddof)
+            nll_m, nll_s, nll_fmt_t = _nll_stats(
+                [r["nll"] for r in group], std_ddof, real_seed_invariant[t_idx]
+            )
             by_time_rows.append(
                 {
                     **extra,
@@ -244,7 +281,8 @@ def evaluate_models(
                     "w2_formatted": format_mean_std(w2_m, w2_s),
                     "nll_mean": nll_m,
                     "nll_std": nll_s,
-                    "nll_formatted": format_mean_std(nll_m, nll_s),
+                    "nll_formatted": nll_fmt_t,
+                    "nll_seed_invariant": real_seed_invariant[t_idx],
                 }
             )
 
@@ -264,10 +302,9 @@ def evaluate_models(
                 nll_per_seed.append(float(np.mean(nlls)))
         w1_m, w1_s = _mean_std(w1_per_seed, ddof=std_ddof)
         w2_m, w2_s = _mean_std(w2_per_seed, ddof=std_ddof)
-        nll_m, nll_s = _mean_std(nll_per_seed, ddof=std_ddof)
+        nll_m, nll_s, nll_fmt = _nll_stats(nll_per_seed, std_ddof, all_real_seed_invariant)
         w1_fmt = format_mean_std(w1_m, w1_s)
         w2_fmt = format_mean_std(w2_m, w2_s)
-        nll_fmt = format_mean_std(nll_m, nll_s)
         summary_rows.append(
             {
                 **extra,
@@ -283,7 +320,13 @@ def evaluate_models(
                 "nll_mean": nll_m,
                 "nll_std": nll_s,
                 "nll_formatted": nll_fmt,
-                "uncertainty_note": "MC sampling std across seeds on fixed checkpoints",
+                "nll_seed_invariant": all_real_seed_invariant,
+                "uncertainty_note": (
+                    "MC sampling std across seeds on fixed checkpoints; NLL has no std "
+                    "because every seed scores the identical X_real rows"
+                    if all_real_seed_invariant
+                    else "MC sampling std across seeds on fixed checkpoints"
+                ),
             }
         )
         table_rows.append(

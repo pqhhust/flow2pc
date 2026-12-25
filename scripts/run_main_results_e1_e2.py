@@ -290,6 +290,9 @@ def build_experiment_config(
             "max_nfe": ode["max_nfe"],
             "ode_substeps": ode_substeps,
         }
+        if args.e1_1_teacher_kde_bank_sizes:
+            evaluation["teacher_kde_bank_sizes"] = sorted(set(args.e1_1_teacher_kde_bank_sizes))
+            evaluation["teacher_kde_bandwidth_count"] = args.kde_bandwidth_count
     elif experiment == "e1_2":
         evaluation = {
             "seeds": sorted(set(args.seeds)),
@@ -306,6 +309,8 @@ def build_experiment_config(
             "kde_bank_sizes": sorted(set(args.e2_1_kde_bank_sizes)),
             "mask_ratios": [float(r) for r in args.e2_1_mask_ratios],
             "masks_per_ratio": args.e2_1_masks_per_ratio,
+            "mask_mode": args.e2_1_mask_mode,
+            "kde_bandwidth_count": args.kde_bandwidth_count,
             "query_batch_size": args.e2_1_query_batch_size,
             "warmup_iters": args.e2_1_warmup_iters,
             "n_samples": args.e2_1_n_samples,
@@ -457,6 +462,26 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict]]:
             "not an untouched test cohort). E1.1 and E2.1 operate in raw feature coordinates "
             "(including exact affine preprocessing Jacobians for NLL) so MFM and MMFM are "
             "directly comparable in identical units."
+            + (
+                f" E1.1 adds teacher density reference rows `{{Teacher}} + KDE (M)` for "
+                f"M={sorted(set(args.e1_1_teacher_kde_bank_sizes))}: full-dimensional Gaussian KDE "
+                "(per-dimension Scott bandwidth, shared with E2.1) on teacher ODE samples, scored on "
+                "the same held-out rows as the Flow2PC NLL; it estimates, not computes exactly, the "
+                "teacher likelihood."
+                if "e1_1" in experiments and args.e1_1_teacher_kde_bank_sizes
+                else ""
+            )
+            + (
+                f" E2.1 uses mask_mode={args.e2_1_mask_mode} (auto = exhaustive through "
+                "D=5, seeded random masks above D=5) and KDE Scott bandwidth count="
+                f"{args.kde_bandwidth_count}; it reports warm latency (pre-generated teacher banks) "
+                "and cold latency/speedup (including timed teacher ODE bank generation per "
+                "evaluated t, amortized over all queries at t), plus the unamortized ODE bank time "
+                "per time point and time-to-first-batch latency/speedup (ODE bank for a t with no "
+                "cached bank + one query batch)."
+                if "e2_1" in experiments
+                else ""
+            )
         ),
         "promoted_runs": promoted,
         "jobs": jobs,
@@ -490,6 +515,98 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict]]:
     )
     launch_script.chmod(0o755)
     return batch_dir, jobs
+
+
+COMBINED_HEADERS = (
+    "Dataset",
+    "Subrun",
+    "Method",
+    "W1 ↓",
+    "W2 ↓",
+    "NLL ↓",
+    "Marginal NLL ↓",
+    "Latency (ms/q) ↓",
+    "Cold latency (ms/q) ↓",
+    "Cold speedup ↑",
+    "ODE bank per t (ms) ↓",
+    "Time-to-first-batch (ms) ↓",
+    "Time-to-first-batch speedup ↑",
+    "Peak VRAM (GB) ↓",
+)
+COMBINED_NOTE = (
+    "W1/W2/NLL from E1.1 (held-out t, raw coordinates; NLL = total nats over all D coordinates; "
+    "teacher NLL only via `+ KDE` rows; Flow2PC NLL without `±` = every seed scores the same "
+    "real rows, so its seed std is structurally zero). Marginal NLL/latency/VRAM from E2.1 (same held-out t; "
+    "Marginal NLL = nats per observed coordinate, averaged over mask sizes). Cold latency adds "
+    "teacher ODE sample-bank generation for each evaluated t, amortized over all queries at t; "
+    "ODE bank per t (ms) is that generation time for one time point (not amortized), and "
+    "Time-to-first-batch = time from a query at a t with no cached bank to the first answered "
+    "batch (ODE bank per t + one query batch for KDE; one batch for Flow2PC). `—` = not defined for that method or not "
+    "computed in this batch."
+)
+E1_1_NOTE = (
+    "E1.1 notes: raw feature coordinates (not paper/whitened units). Teacher = ODE rollout from "
+    "real t_0 states; Flow2PC = direct PC sampling/density at t; both vs real X_real(t). Under "
+    "fold-1 there is one held-out t, so the macro-average over t is that single time. Teacher "
+    "seed std reflects only t_0 initial-state subsampling (see dataset_audit.csv). Flow2PC NLL "
+    "without `±` means every seed scores the identical real rows (deterministic exact NLL)."
+)
+
+
+def build_combined_e1_1_e2_1_rows(
+    e1_1_rows: Sequence[dict],
+    e2_1_rows: Sequence[dict],
+) -> list[dict]:
+    """Join E1.1 and E2.1 table rows on (Dataset, Subrun, Method) into one long table."""
+    combined: dict[tuple[str, str, str], dict] = {}
+    order: list[tuple[str, str, str]] = []
+
+    def _slot(row: dict) -> dict:
+        key = (str(row.get("Dataset")), str(row.get("Subrun")), str(row.get("Method")))
+        if key not in combined:
+            combined[key] = {h: "—" for h in COMBINED_HEADERS}
+            combined[key].update({"Dataset": key[0], "Subrun": key[1], "Method": key[2]})
+            order.append(key)
+        return combined[key]
+
+    for row in e1_1_rows:
+        slot = _slot(row)
+        for col in ("W1 ↓", "W2 ↓", "NLL ↓"):
+            if row.get(col) not in (None, ""):
+                slot[col] = row[col]
+    for row in e2_1_rows:
+        slot = _slot(row)
+        for col in (
+            "Marginal NLL ↓",
+            "Latency (ms/q) ↓",
+            "Cold latency (ms/q) ↓",
+            "Cold speedup ↑",
+            "ODE bank per t (ms) ↓",
+            "Time-to-first-batch (ms) ↓",
+            "Time-to-first-batch speedup ↑",
+            "Peak VRAM (GB) ↓",
+        ):
+            if row.get(col) not in (None, ""):
+                slot[col] = row[col]
+
+    group_rank: dict[tuple[str, str], int] = {}
+    for key in order:
+        group_rank.setdefault((key[0], key[1]), len(group_rank))
+
+    def _rank(key: tuple[str, str, str]) -> tuple:
+        method = key[2]
+        backbone = method.split(" + ")[0]
+        kind = 2 if "+ Flow2PC" in method else (1 if "+ KDE" in method else 0)
+        size = 0
+        if "+ KDE (" in method:
+            tag = method.rsplit("(", 1)[-1].rstrip(")")
+            if tag.endswith("k") and tag[:-1].isdigit():
+                size = int(tag[:-1]) * 1000
+            elif tag.isdigit():
+                size = int(tag)
+        return (group_rank[(key[0], key[1])], backbone, kind, size)
+
+    return [combined[k] for k in sorted(order, key=_rank)]
 
 
 def _job_is_complete(job: dict) -> bool:
@@ -641,7 +758,16 @@ def summarize_batch(batch_dir: Path, *, print_tables: bool = False) -> dict:
         write_csv(tables_dir / "e1_1_table.csv", e1_1_table_rows)
         write_csv(tables_dir / "e1_1_summary.csv", e1_1_summary_rows)
         (tables_dir / "e1_1_table.md").write_text(e1_1_md + "\n")
-        md_sections.extend(["## Metric 1.1 (E1.1): Marginal Distribution Reconstruction (`to real`)", "", e1_1_md, ""])
+        md_sections.extend(
+            [
+                "## Metric 1.1 (E1.1): Marginal Distribution Reconstruction (`to real`)",
+                "",
+                e1_1_md,
+                "",
+                E1_1_NOTE,
+                "",
+            ]
+        )
 
     if e1_2_table_rows or "e1_2" in manifest.get("experiments", []):
         e1_2_headers = (
@@ -666,6 +792,11 @@ def summarize_batch(batch_dir: Path, *, print_tables: bool = False) -> dict:
             "Marginal NLL ↓",
             "Latency (ms/q) ↓",
             "Speedup ↑",
+            "Cold latency (ms/q) ↓",
+            "Cold speedup ↑",
+            "ODE bank per t (ms) ↓",
+            "Time-to-first-batch (ms) ↓",
+            "Time-to-first-batch speedup ↑",
             "Peak VRAM (GB) ↓",
         )
         e2_1_md = _format_markdown_table(e2_1_headers, e2_1_table_rows)
@@ -673,6 +804,22 @@ def summarize_batch(batch_dir: Path, *, print_tables: bool = False) -> dict:
         write_csv(tables_dir / "e2_1_summary.csv", e2_1_summary_rows)
         (tables_dir / "e2_1_table.md").write_text(e2_1_md + "\n")
         md_sections.extend(["## Metric 2.1 (E2.1): Marginal Query Efficiency", "", e2_1_md, ""])
+
+    combined_rows = build_combined_e1_1_e2_1_rows(e1_1_table_rows, e2_1_table_rows)
+    if combined_rows:
+        combined_md_table = _format_markdown_table(COMBINED_HEADERS, combined_rows)
+        write_csv(tables_dir / "combined_e1_1_e2_1.csv", combined_rows)
+        (tables_dir / "combined_e1_1_e2_1.md").write_text(combined_md_table + "\n")
+        md_sections.extend(
+            [
+                "## Combined E1.1 + E2.1 (one row per method)",
+                "",
+                COMBINED_NOTE,
+                "",
+                combined_md_table,
+                "",
+            ]
+        )
 
     combined_md = "\n".join(md_sections)
     (tables_dir / "README.md").write_text(combined_md)
@@ -690,6 +837,7 @@ def summarize_batch(batch_dir: Path, *, print_tables: bool = False) -> dict:
         "e1_1_table": e1_1_table_rows,
         "e1_2_table": e1_2_table_rows,
         "e2_1_table": e2_1_table_rows,
+        "combined_e1_1_e2_1_table": combined_rows,
     }
     _atomic_write_json(batch_dir / "all_metrics_summary.json", summary_payload)
 
@@ -1051,6 +1199,17 @@ def build_parser() -> argparse.ArgumentParser:
         default="protocol",
         help="E1.1 real target marginal split (default: protocol)",
     )
+    parser.add_argument(
+        "--e1-1-teacher-kde-bank-sizes",
+        type=int,
+        nargs="+",
+        default=[],
+        help=(
+            "Optional E1.1 teacher density reference: full-dimensional Gaussian KDE on M teacher "
+            "samples, adding `{Teacher} + KDE (M)` NLL rows on the same held-out rows as the "
+            "Flow2PC NLL (default: disabled; e.g. 1000 10000)"
+        ),
+    )
 
     # E1.2 specific
     parser.add_argument(
@@ -1109,7 +1268,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--e2-1-masks-per-ratio",
         type=int,
         default=5,
-        help="E2.1 random masks K per ratio (default: 5)",
+        help="E2.1 random masks K per ratio (default: 5; ignored by --e2-1-mask-mode exhaustive)",
+    )
+    parser.add_argument(
+        "--e2-1-mask-mode",
+        choices=("auto", "exhaustive", "random"),
+        default="auto",
+        help=(
+            "E2.1 observation masks: auto uses exhaustive through D=5 and random above D=5 "
+            "(default); exhaustive enumerates all C(D,|O|) subsets and drops ratios with a "
+            "repeated |O|; random uses the historical K seeded masks"
+        ),
+    )
+    parser.add_argument(
+        "--kde-bandwidth-count",
+        choices=("unique", "nominal"),
+        default="unique",
+        help=(
+            "Count used in Scott's factor for teacher KDE baselines (E2.1 and optional E1.1 rows): "
+            "unique = distinct teacher bank rows (default), nominal = M (historical E2.1)"
+        ),
     )
     parser.add_argument(
         "--e2-1-query-batch-size",

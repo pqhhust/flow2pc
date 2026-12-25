@@ -270,3 +270,104 @@ def test_e2_1_config_and_gpu1_device_policy(tmp_path, monkeypatch):
     if torch.cuda.is_available():
         with pytest.raises(ValueError, match="physical GPU 1"):
             resolve_e2_1_device("cuda:0")
+
+
+def test_exhaustive_masks_enumerate_all_subsets_and_drop_repeated_sizes():
+    masks_5d = generate_observation_masks(5, ratios=(0.25, 0.50, 0.75), seed=0, mode="exhaustive")
+    again = generate_observation_masks(5, ratios=(0.25, 0.50, 0.75), seed=9, mode="exhaustive")
+    sizes = {}
+    for ratio, mask in masks_5d:
+        sizes.setdefault(ratio, set()).add(tuple(mask.nonzero().flatten().tolist()))
+    # |O| = 1, round(2.5) = 2, round(3.75) = 4 -> C(5,1) + C(5,2) + C(5,4) masks, all distinct.
+    assert {r: len(s) for r, s in sizes.items()} == {0.25: 5, 0.5: 10, 0.75: 5}
+    assert all({len(o) for o in s} == {n} for s, n in zip(sizes.values(), (1, 2, 4)))
+    assert [m.tolist() for _, m in masks_5d] == [m.tolist() for _, m in again]
+
+    # D = 2: every ratio maps to |O| = 1, so only the first ratio survives.
+    masks_2d = generate_observation_masks(2, ratios=(0.25, 0.50, 0.75), mode="exhaustive")
+    assert [r for r, _ in masks_2d] == [0.25, 0.25]
+    with pytest.raises(ValueError, match="mask mode"):
+        generate_observation_masks(5, mode="bogus")
+
+
+def test_kde_bandwidth_count_uses_distinct_rows_in_scott_factor():
+    from flow2pc.experiments.e2_1.metrics import count_unique_rows
+
+    gen = torch.Generator().manual_seed(1)
+    unique_bank = torch.randn((40, 3), generator=gen, dtype=torch.float64)
+    bank = unique_bank.repeat(5, 1)  # deterministic ODE banks repeat reused source states
+    x = torch.randn((6, 3), generator=gen, dtype=torch.float64)
+    mask = torch.tensor([True, False, True])
+    assert count_unique_rows(bank) == 40
+
+    s_obs, x_obs = bank[:, mask], x[:, mask]
+    sigma = s_obs.std(dim=0, correction=1) + 1e-6
+    h = 40 ** (-1.0 / (2 + 4)) * sigma
+    z = (x_obs[:, None, :] - s_obs[None, :, :]) / h
+    expected = (
+        torch.logsumexp(-0.5 * z.square().sum(-1), dim=-1)
+        - math.log(len(bank))
+        - (0.5 * math.log(2.0 * math.pi) + torch.log(h)).sum()
+    )
+    actual = kde_marginal_log_prob(x, bank, mask, bandwidth_count=40)
+    assert torch.allclose(actual, expected, atol=1e-10, rtol=1e-10)
+    nominal = kde_marginal_log_prob(x, bank, mask)
+    assert not torch.allclose(actual, nominal)
+
+
+def test_e2_1_cold_latency_includes_bank_generation_and_new_config_options():
+    results = run_dummy_demo(
+        dim=4,
+        n_samples=32,
+        seeds=(0, 1),
+        times=(0.5,),
+        kde_bank_sizes=(64, 128),
+        mask_ratios=(0.25, 0.50),
+        masks_per_ratio=2,
+        query_batch_size=16,
+        warmup_iters=1,
+        pc_kind="gaussian",
+        device="cpu",
+        output_dir=None,
+        print_table=False,
+    )
+    assert list(results["table"][0].keys()) == list(TABLE_COLUMNS)
+    for row in results["summary"]:
+        if "+ KDE" in row["method"]:
+            assert row["bank_generation_ms_mean"] > 0.0
+            assert row["cold_latency_ms_per_query_mean"] > row["latency_ms_per_query_mean"]
+        else:
+            assert row["bank_generation_ms_mean"] == 0.0
+            assert row["cold_latency_ms_per_query_mean"] == pytest.approx(row["latency_ms_per_query_mean"])
+        if row["method"].endswith("KDE (128)"):
+            assert row["cold_speedup_formatted"] == "1.00 ± 0.00×"
+            assert row["time_to_first_batch_speedup_formatted"] == "1.00 ± 0.00×"
+
+    # Unamortized ODE bank time per time point and time-to-first-batch (one bank + one batch).
+    for row in results["per_seed"]:
+        assert row["bank_generation_ms_per_time"] == pytest.approx(
+            row["bank_generation_ms"] / row["n_times"]
+        )
+        assert row["time_to_first_batch_ms"] == pytest.approx(
+            row["bank_generation_ms_per_time"] + row["latency_ms_per_batch"]
+        )
+        if "+ KDE" in row["method"]:
+            assert row["bank_generation_ms_per_time"] > 0.0
+            assert row["time_to_first_batch_ms"] > row["latency_ms_per_batch"]
+        else:
+            assert row["bank_generation_ms_per_time"] == 0.0
+            assert row["time_to_first_batch_ms"] == pytest.approx(row["latency_ms_per_batch"])
+    for row in results["by_time"]:
+        if "+ KDE" in row["method"]:
+            assert row["bank_generation_ms_mean"] > 0.0
+        else:
+            assert row["bank_generation_ms_mean"] == 0.0
+
+    resolved = resolve_e2_1_config({})
+    assert resolved["mask_mode"] == "random" and resolved["kde_bandwidth_count"] == "nominal"
+    resolved = resolve_e2_1_config({"mask_mode": "exhaustive", "kde_bandwidth_count": "unique"})
+    assert resolved["mask_mode"] == "exhaustive" and resolved["kde_bandwidth_count"] == "unique"
+    with pytest.raises(ValueError, match="mask_mode"):
+        resolve_e2_1_config({"mask_mode": "all"})
+    with pytest.raises(ValueError, match="kde_bandwidth_count"):
+        resolve_e2_1_config({"kde_bandwidth_count": "auto"})

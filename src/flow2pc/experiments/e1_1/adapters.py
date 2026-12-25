@@ -206,9 +206,13 @@ class ODETeacherAdapter:
             raise ValueError("Teacher initial source split at t_0 is empty")
         self._cache: dict[tuple[int, int, float], torch.Tensor] = {}
 
+    def initial_sampling(self, n: int) -> str:
+        """How `n` initial t_0 states are drawn from the source pool (audit only)."""
+        return "without_replacement" if len(self.source_pool) >= int(n) else "with_replacement"
+
     def _initial_batch(self, n: int, t: float, seed: int) -> torch.Tensor:
         pool = self.source_pool
-        if len(pool) >= n:
+        if self.initial_sampling(n) == "without_replacement":
             rng = np.random.default_rng(np.random.SeedSequence([int(seed), int(round(float(t) * 100_000)), 3303]))
             indices = rng.choice(len(pool), size=n, replace=False)
         else:

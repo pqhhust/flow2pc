@@ -26,6 +26,12 @@ DEFAULTS = {
     "max_nfe": 50000,
     "ode_substeps": 100,
     "std_ddof": 1,
+    # "random" (historical) draws masks_per_ratio masks per ratio; "exhaustive" enumerates
+    # all C(D, |O|) masks and drops ratios that repeat an earlier |O|.
+    "mask_mode": "random",
+    # "nominal" (historical) uses M in Scott's factor; "unique" uses the number of distinct
+    # teacher bank rows (banks larger than the t_0 source pool repeat ODE states).
+    "kde_bandwidth_count": "nominal",
 }
 
 
@@ -101,6 +107,10 @@ def resolve(value: dict) -> dict:
         raise ValueError("evaluation.source_split must be all or train")
     if result["reference_split"] not in ("protocol", "test", "val", "all"):
         raise ValueError("evaluation.reference_split must be protocol, test, val, or all")
+    if result["mask_mode"] not in ("random", "exhaustive", "auto"):
+        raise ValueError("evaluation.mask_mode must be random, exhaustive, or auto")
+    if result["kde_bandwidth_count"] not in ("nominal", "unique"):
+        raise ValueError("evaluation.kde_bandwidth_count must be nominal or unique")
 
     indices = result["time_indices"]
     if indices is not None and (

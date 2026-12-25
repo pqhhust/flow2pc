@@ -1,16 +1,14 @@
 ---
 name: flow2pc-experiments
-description: Prepare or inspect Flow2PC training, distillation and tuning runs, experiment recipes, GPU launchers, or run artifacts.
+description: Prepare or inspect Flow2PC training, distillation, tuning runs, recipes, GPU launchers or artifacts.
 ---
 
 # Flow2PC experiments
 
-Follow the repository's `AGENTS.md`, including its scientific and execution-authorization rules. This skill does not authorize running training, distillation, evaluation, or tests.
+Follow repository `AGENTS.md`; this skill does not authorize training, distillation, evaluation or tests.
 
-- `outputs/` contains local run artifacts, not authoritative defaults. Inspect saved configs, dataset identities, seed, preprocessing, physical/model times, holdouts, and run status before copying settings into a recipe.
-- Separate independent seeds from temporal holdouts and tuning populations; do not report validation/tuning metrics as independent test results. If runs disagree on scientific settings, preserve distinct recipes or ask for a design decision.
-- Keep output paths for new runs separate from existing artifacts. Never overwrite checkpoints or reuse a run directory silently. Preserve checkpoint and source provenance when moving files.
-- For pretrained teachers, document the required native source, checkpoint and dataset configuration. Missing external code or data must produce an actionable error, not an automatic download or substitute algorithm.
-- When preparing training or tuning scripts, inspect and reuse compatible existing scripts and orchestration first; extend them with requested datasets or configurations where appropriate instead of duplicating them. Preserve scientific settings unless explicitly authorized to change them.
-- Design multi-run training and tuning launchers to run on physical GPU 1 only, scheduling pending jobs on GPU 1 as memory permits within the VRAM limits in `AGENTS.md`. Check GPU 1 availability and memory, coordinate with compatible GPU locks, and keep the memory threshold configurable without overriding the GPU 1 restriction or VRAM limits. This does not authorize launching a run.
-- For every training run, name the experiment tracking group `<dataset>-<pretrain>`. For distillation, use `<dataset>-<pretrain>-<student>`, such as `gom-mfm` and `gom-mfm-hclt` respectively. Apply this convention when configuring or launching a run.
+- Treat `outputs/` as local artifacts, not defaults. Before reusing settings, inspect configs, dataset identity, seeds, preprocessing, physical/model times, holdouts and run status. Keep independent seeds separate from temporal holdouts/tuning; never present tuning metrics as independent test results. Preserve separate recipes or ask when scientific settings conflict.
+- Give new runs separate output paths; never silently overwrite checkpoints or reuse run directories. Preserve checkpoint/source provenance. Document each teacher's required native code, checkpoint and dataset config; missing code/data must produce an actionable error, never an auto-download or algorithm substitute.
+- Inspect and extend compatible scripts/orchestration before creating duplicates. Preserve scientific settings unless authorized to change them.
+- Launchers must use physical GPU 1 only and stay within `AGENTS.md`'s combined VRAM budget. Check GPU 1 availability/memory, coordinate compatible GPU locks, and allow a configurable memory threshold without relaxing those limits. This does not authorize launching.
+- Tracking groups: training `<dataset>-<pretrain>`; distillation `<dataset>-<pretrain>-<student>` (e.g. `gom-mfm`, `gom-mfm-hclt`). Apply when configuring or launching runs.

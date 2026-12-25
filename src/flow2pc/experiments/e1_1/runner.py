@@ -16,6 +16,7 @@ from flow2pc.experiments.e1_1.adapters import (
     select_time_indices,
 )
 from flow2pc.experiments.e1_1.metrics import evaluate_models, format_summary_table
+from flow2pc.experiments.e1_1.teacher_kde import evaluate_teacher_kde_nll, merge_after_teacher
 from flow2pc.experiments.io import write_csv
 from flow2pc.experiments.selection import (
     digest,
@@ -116,6 +117,20 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         eval_physical_times = [physical_times_all[i] for i in indices]
 
         real_sampler = RealMarginalSampler(dataset, indices, settings["reference_split"])
+        method = config["teacher"]["name"]
+        teacher_adapter = ODETeacherAdapter(
+            method, teacher, dataset, settings, device=exec_device
+        )
+        student_adapter = Flow2PCStudentAdapter(
+            method, student, dataset, batch_size=settings["batch_size"]
+        )
+        teacher_pool_size = int(len(teacher_adapter.source_pool))
+
+        def _n_effective(idx: int) -> int:
+            if settings["n_samples"] == 0:
+                return real_sampler.counts[idx]
+            return min(settings["n_samples"], real_sampler.counts[idx])
+
         audit = [
             {
                 "experiment": "e1_1",
@@ -128,12 +143,11 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 "reference_split": real_sampler.splits[idx],
                 "n_available": real_sampler.counts[idx],
                 "n_requested": settings["n_samples"],
-                "n_effective": (
-                    real_sampler.counts[idx]
-                    if settings["n_samples"] == 0
-                    else min(settings["n_samples"], real_sampler.counts[idx])
-                ),
+                "n_effective": _n_effective(idx),
                 "source_split": settings["source_split"],
+                # Teacher seed std reflects only which t_0 states start the ODE rollouts.
+                "teacher_source_pool_size": teacher_pool_size,
+                "teacher_initial_sampling": teacher_adapter.initial_sampling(_n_effective(idx)),
                 "teacher_checkpoint": config["teacher"]["checkpoint"],
                 "student_checkpoint": selection["checkpoint"],
             }
@@ -144,13 +158,6 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             atomic_json(output / "dataset_contract.json", dataset.contract())
 
         logger = LocalLogger(output, config, append=(output / "metrics.jsonl").is_file())
-        method = config["teacher"]["name"]
-        teacher_adapter = ODETeacherAdapter(
-            method, teacher, dataset, settings, device=exec_device
-        )
-        student_adapter = Flow2PCStudentAdapter(
-            method, student, dataset, batch_size=settings["batch_size"]
-        )
 
         print(
             f"E1.1 {method}/{config['dataset']}: evaluating {teacher_adapter.name} vs "
@@ -170,7 +177,68 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             metadata={"experiment": "e1_1", "dataset": config["dataset"]},
         )
 
+        bank_sizes = settings.get("teacher_kde_bank_sizes") or []
+        teacher_density = None
+        if bank_sizes:
+            print(
+                f"E1.1 {method}/{config['dataset']}: teacher density reference "
+                f"{teacher_adapter.name} + KDE {bank_sizes} (full {int(dataset.dim)}D, "
+                f"t_0 source pool={len(teacher_adapter.source_pool)})",
+                flush=True,
+            )
+            kde = evaluate_teacher_kde_nll(
+                teacher_adapter,
+                real_sampler,
+                eval_model_times,
+                settings["seeds"],
+                bank_sizes,
+                n_samples=settings["n_samples"],
+                std_ddof=settings["std_ddof"],
+                physical_times=eval_physical_times,
+                time_indices=indices,
+                metadata={"experiment": "e1_1", "dataset": config["dataset"]},
+                source_pool_size=len(teacher_adapter.source_pool),
+                bandwidth_count=settings["teacher_kde_bandwidth_count"],
+            )
+            evaluation = {
+                "per_seed": [*evaluation["per_seed"], *kde["per_seed"]],
+                "by_time": [*evaluation["by_time"], *kde["by_time"]],
+                "summary": merge_after_teacher(
+                    evaluation["summary"], kde["summary"], teacher_adapter.name, "method"
+                ),
+                "table": merge_after_teacher(
+                    evaluation["table"], kde["table"], teacher_adapter.name, "Method"
+                ),
+            }
+            teacher_density = {
+                "estimator": "gaussian_kde_full_dim",
+                "bandwidth": (
+                    "per-dimension Scott rule (shared with E2.1 kde_marginal_log_prob), count="
+                    + settings["teacher_kde_bandwidth_count"]
+                ),
+                "coordinate_space": "raw",
+                "bank_sizes": list(bank_sizes),
+                "bank_source": "teacher ODE samples from t_0 source pool (E2.1 TeacherSampleAdapter semantics)",
+                "t0_source_pool_size": int(len(teacher_adapter.source_pool)),
+                "nll_units": "total nats over all D coordinates (same as Flow2PC NLL)",
+                "note": (
+                    "KDE NLL is an estimator of the teacher marginal density (bandwidth/bank-size "
+                    "dependent), not an exact teacher likelihood. Banks larger than the t_0 source "
+                    "pool reuse initial states with replacement."
+                ),
+            }
+
         write_csv(output / "per_seed.csv", evaluation["per_seed"])
+        nll_seed_invariant = bool(
+            next(
+                (
+                    row.get("nll_seed_invariant", False)
+                    for row in evaluation["summary"]
+                    if row["method"] == student_adapter.name
+                ),
+                False,
+            )
+        )
         write_csv(output / "by_time.csv", evaluation["by_time"])
         write_csv(output / "summary.csv", evaluation["summary"])
         write_csv(output / "table.csv", evaluation["table"])
@@ -199,6 +267,34 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             "seeds": settings["seeds"],
             "time_indices": indices,
             "selection": selection,
+            **({"teacher_density": teacher_density} if teacher_density is not None else {}),
+            "coordinates": {
+                "w1_w2": "raw_feature_coordinates",
+                "nll": "raw_feature_coordinates, total nats over all D coordinates",
+            },
+            "notes": {
+                "n_eval_times": len(indices),
+                "eval_physical_times": eval_physical_times,
+                "time_aggregation": (
+                    "per-seed macro-average over the evaluated times, then mean ± std across "
+                    "seeds; with a single held-out time this is the metric at that time"
+                ),
+                "nll_seed_invariant": nll_seed_invariant,
+                "nll_std": (
+                    "omitted: every seed scores the identical X_real rows with a deterministic "
+                    "exact log-density"
+                    if nll_seed_invariant
+                    else "std across seeds of per-seed NLL on resampled X_real rows"
+                ),
+                "teacher_vs_student": (
+                    "Teacher = ODE rollout from real t_0 states; Student = direct PC sampling/"
+                    "density at t. Both are compared to real X_real(t), not to each other."
+                ),
+                "teacher_seed_std": (
+                    "reflects only t_0 initial-state subsampling (see dataset_audit.csv "
+                    "teacher_source_pool_size / teacher_initial_sampling)"
+                ),
+            },
             "summary": evaluation["summary"],
             "table": evaluation["table"],
         }
