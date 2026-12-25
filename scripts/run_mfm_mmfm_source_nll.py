@@ -140,6 +140,17 @@ REMAINING_7_V3_TARGETS: tuple[tuple[str, str], ...] = (
     ("mfm", "lidar"),
     ("mfm", "sphere"),
 )
+# remaining-7-v4: single-phase total-loss follow-up for pairs that were not
+# promoted. MFM LiDAR/Sphere are excluded because their remaining-7-v3 batch is
+# resumed in place; MMFM Beijing and Knot (both methods) are excluded because
+# the untrained step-1 student beat every trained checkpoint.
+REMAINING_7_V4_TARGETS: tuple[tuple[str, str], ...] = (
+    ("mmfm", "lidar"),
+    ("mmfm", "sphere"),
+    ("mfm", "cell_tracking"),
+    ("mfm", "gom"),
+    ("mmfm", "cell_tracking"),
+)
 ALL_PROFILE_CHOICES = (
     "cite5",
     "cite50",
@@ -912,6 +923,56 @@ def remaining_7_v3_trials(method, profile, *, steps_override=None):
             for weight in weights for lr, schedule, ratio, latents in settings]
 
 
+def remaining_7_v4_trials(method, profile, *, steps_override=None):
+    """Single-phase ``velocity_mse + lambda * source_nll(t=0)`` follow-up grid.
+
+    Objective, query sampler (method paths) and selection protocol are
+    unchanged from remaining-7/v3; only lambda, LR/schedule, capacity, step
+    budget and the early validation cadence vary. Validation alone ranks trials.
+
+    - MMFM LiDAR: v3 improved with smaller lambda + cosine; adds lambda 0.05,
+      a lower cosine LR and a longer budget (no exact v3 duplicates).
+    - MMFM Sphere: lambda 0.5 was best in both batches; refine around it
+      (the v3 lambda-0.5 / lr-1e-3-cosine / 64-latent setting is skipped).
+    - MFM Cell Tracking: best checkpoint at step 1000 then drift; lower cosine
+      LRs, short budget and dense early validation.
+    - MFM GoM: only lambda 2 avoided late blow-up; larger lambdas, lower LRs.
+    - MMFM Cell Tracking: source NLL drifted for every lambda <= 2; try much
+      larger lambdas at a low cosine LR.
+    """
+    if (method, profile) not in REMAINING_7_V4_TARGETS:
+        return []
+    # (weight, lr, num_latents)
+    early_until = 2000
+    if (method, profile) == ("mmfm", "lidar"):
+        steps = 80000
+        grid = [(0.05, 1e-3, latents) for latents in (64, 128)]
+        grid += [(w, 3e-4, latents) for w in (0.05, 0.1, 0.25) for latents in (64, 128)]
+    elif (method, profile) == ("mmfm", "sphere"):
+        steps = 60000
+        grid = [(w, lr, 64) for w in (0.35, 0.5, 0.7) for lr in (3e-4, 1e-3)
+                if not (w == 0.5 and lr == 1e-3)]
+    elif (method, profile) == ("mfm", "cell_tracking"):
+        steps, early_until = 10000, 5000
+        grid = [(w, lr, 64) for w in (0.5, 1.0) for lr in (1e-4, 3e-4)]
+    elif (method, profile) == ("mfm", "gom"):
+        steps, early_until = 10000, 5000
+        grid = [(w, lr, 64) for w in (2.0, 3.0, 5.0) for lr in (1e-4, 3e-4)]
+    else:  # ("mmfm", "cell_tracking")
+        steps, early_until = 10000, 5000
+        grid = [(w, 1e-4, 64) for w in (5.0, 10.0)]
+    if steps_override is not None:
+        steps = int(steps_override)
+    if steps < 250:
+        raise ValueError("remaining-7-v4 requires at least 250 steps")
+    return [dict(weight=float(weight), lr=float(lr), num_latents=int(latents),
+                 time_embedding_dim=32, steps=steps, batch_size=128,
+                 gradient_clip=1.0, min_selection_step=250, lr_schedule="cosine",
+                 min_lr_ratio=0.05, early_validate_every=250,
+                 early_validate_until=min(early_until, steps), validate_initial=True)
+            for weight, lr, latents in grid]
+
+
 def _fold_dir_name(fold: int | str) -> str:
     return f"fold-{fold}" if isinstance(fold, int) else str(fold)
 
@@ -958,6 +1019,10 @@ def _positive_unique(values: list[float] | tuple[float, ...], label: str) -> Non
 def _allocator_bytes_for_workers(budget_gb: float, workers: int) -> int:
     if type(workers) is not int or not 1 <= workers <= 16:
         raise ValueError("workers-per-gpu must be an integer in [1, 16]")
+    if workers == 8 and budget_gb == 12.0:
+        # Lightweight HCLT sweep: retain 1 GB/worker of non-Torch headroom
+        # within the 12 GB total, plus the existing live process-VRAM guard.
+        return 500_000_000
     if workers <= 8:
         return worker_allocation_bytes(budget_gb, workers)
     if not math.isfinite(budget_gb) or not 12.0 <= budget_gb <= 16.0:
@@ -2243,6 +2308,7 @@ def build_parser() -> argparse.ArgumentParser:
             "remaining-7",
             "remaining-7-v2",
             "remaining-7-v3",
+            "remaining-7-v4",
         ),
         default="none",
         help=(
@@ -2350,6 +2416,8 @@ def _resolve_output_root(args: argparse.Namespace) -> Path:
         return (DEFAULT_OUTPUT_ROOT / "remaining-7-v2").resolve()
     if args.tuning_preset == "remaining-7-v3":
         return (DEFAULT_OUTPUT_ROOT / "remaining-7-v3").resolve()
+    if args.tuning_preset == "remaining-7-v4":
+        return (DEFAULT_OUTPUT_ROOT / "remaining-7-v4").resolve()
     if args.tuning_preset == "remaining-7":
         return DEFAULT_REMAINING_7_OUTPUT_ROOT.resolve()
     return DEFAULT_OUTPUT_ROOT.resolve()
@@ -2368,6 +2436,8 @@ def _preset_targets(preset: str) -> tuple[tuple[str, str], ...] | None:
         return REMAINING_7_TARGETS
     if preset == "remaining-7-v3":
         return REMAINING_7_V3_TARGETS
+    if preset == "remaining-7-v4":
+        return REMAINING_7_V4_TARGETS
     return None
 
 
@@ -2416,6 +2486,8 @@ def _trials_for_teacher(record: dict, args: argparse.Namespace) -> list[dict]:
         return remaining_7_v2_trials(method, profile, steps_override=args.steps)
     if args.tuning_preset == "remaining-7-v3":
         return remaining_7_v3_trials(method, profile, steps_override=args.steps)
+    if args.tuning_preset == "remaining-7-v4":
+        return remaining_7_v4_trials(method, profile, steps_override=args.steps)
     if args.tuning_preset == "remaining-7":
         return remaining_7_trials(
             method,
@@ -2696,6 +2768,16 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict], list[dict
             "parent_tuning_batch": str(DEFAULT_REMAINING_7_OUTPUT_ROOT / "20261214T152400Z-c5b7d62c"),
             "design_note": "Mild query-shift pairs only (LiDAR/Sphere); see remaining-7 diagnostics.",
         }
+    elif args.tuning_preset == "remaining-7-v4":
+        parent_batches = {
+            "parent_tuning_batches": [
+                str(DEFAULT_REMAINING_7_OUTPUT_ROOT / "20261214T152400Z-c5b7d62c"),
+                str(DEFAULT_OUTPUT_ROOT / "remaining-7-v3" / "20261217T120303Z-88dd1777"),
+            ],
+            "design_note": ("Single-phase total loss only (velocity_mse + lambda * source_nll(t=0)), "
+                            "method-path queries; varies lambda/LR/schedule/capacity/steps for "
+                            "non-promoted pairs. MFM LiDAR/Sphere continue in remaining-7-v3."),
+        }
     elif args.tuning_preset == "remaining-7":
         parent_batches = {
             "promoted_initial_8_batches": [
@@ -2707,7 +2789,8 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict], list[dict
         }
     manifest = {
         "baseline_batch": str(args.baseline_batch.resolve()) if args.tuning_preset == "remaining-7-v2" else None,
-        "ranking_metric": "validation" if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3") else "legacy_report",
+        "ranking_metric": ("validation" if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3", "remaining-7-v4")
+                           else "legacy_report"),
         "schema_version": 1,
         "batch_id": batch_id,
         "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -2716,7 +2799,7 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict], list[dict
         "objective": "velocity_mse + source_nll_weight * source_nll(t=0)",
         "selection_metric": (
             "direct_w1_or_direct_w2_per_dataset"
-            if args.tuning_preset in ("remaining-7", "remaining-7-v2", "remaining-7-v3")
+            if args.tuning_preset in ("remaining-7", "remaining-7-v2", "remaining-7-v3", "remaining-7-v4")
             else "direct_w1"
         ),
         "gpu_policy": {
@@ -2749,14 +2832,14 @@ def prepare_batch(args: argparse.Namespace) -> tuple[Path, list[dict], list[dict
         json.dumps(manifest, indent=2, allow_nan=False) + "\n"
     )
     default_workers = (2 if args.tuning_preset == "remaining-7-v2"
-                       else 4 if args.tuning_preset == "remaining-7-v3"
+                       else 4 if args.tuning_preset in ("remaining-7-v3", "remaining-7-v4")
                        else 8 if args.tuning_preset == "remaining-7" else 16)
     launch_script = batch_dir / "launch.sh"
     launch_script.write_text(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n\n"
         + ('export FLOW2PC_ALLOW_MFM_ADAPTER_DRIFT=1\n'
-           if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3") else "")
+           if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3", "remaining-7-v4") else "")
         + f'ROOT="{ROOT.resolve()}"\n'
         f'BATCH="{batch_dir.resolve()}"\n'
         f'PYTHON="${{FLOW2PC_PYTHON:-{args.python}}}"\n'
@@ -2792,7 +2875,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3"):
+    if args.tuning_preset in ("remaining-7-v2", "remaining-7-v3", "remaining-7-v4"):
         # The compatibility loader still verifies the exact reviewed adapter hash.
         os.environ.setdefault("FLOW2PC_ALLOW_MFM_ADAPTER_DRIFT", "1")
 
