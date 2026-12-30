@@ -20,7 +20,7 @@ def resolve(raw, base):
     teacher = mapping(raw["teacher"], "teacher", {
         "name", "checkpoint", "legacy_metadata", "generator_checkpoint", "data_root",
     }, {"name", "checkpoint"})
-    four_teacher_exp = raw["experiment"] in ("e1_1", "e1_2", "e2_1")
+    four_teacher_exp = raw["experiment"] in ("e1_1", "e1_2", "e2_1", "e2_2", "e2_3")
     allowed_teachers = (
         ("mfm", "mmfm", "otpfm", "alicfm")
         if four_teacher_exp
@@ -28,6 +28,8 @@ def resolve(raw, base):
     )
     if teacher["name"] not in allowed_teachers:
         raise ValueError("Experiments currently support ALI-CFM and OTP-FM")
+    if raw["experiment"] == "e2_3" and teacher["name"] not in ("mfm", "mmfm"):
+        raise ValueError("This E2.3 phase supports MFM and MMFM only")
     for key in ("checkpoint", "legacy_metadata", "generator_checkpoint", "data_root"):
         if key in teacher:
             teacher[key] = resolve_path(teacher[key], base, f"teacher.{key}")
@@ -61,7 +63,7 @@ def resolve(raw, base):
         "direct_pc_emd_heldout", "direct_pc_emd_mean", "direct_pc_w2_heldout", "direct_pc_w2_mean",
     ):
         raise ValueError("Select by a saved validation score, student ODE W1, or direct-PC W1/W2")
-    raw.setdefault("device", "auto" if raw["experiment"] == "e2_1" else "cpu")
+    raw.setdefault("device", "auto" if raw["experiment"] in ("e2_1", "e2_2", "e2_3") else "cpu")
     if not isinstance(raw["device"], str):
         raise ValueError("device must be a device string")
     if four_teacher_exp:

@@ -277,9 +277,15 @@ def load_e1_1_pair(config: dict, selection: dict):
         return load_pair(config, selection)
 
     if method in ("mfm", "mmfm"):
-        from flow2pc.distill.runner import _identity, load_resources, verify_student_identity
+        from flow2pc.distill.runner import (
+            _identity,
+            load_reevaluation_resources,
+            load_resources,
+            verify_student_identity,
+        )
         from flow2pc.distill.student import build_student_from_config
         from flow2pc.experiments.selection import digest
+        from flow2pc.utils.checkpoint import strict_source_provenance
         from flow2pc.utils.experiment import ExperimentConfig
         from flow2pc.utils.mfm_mmfm_config import checkpoint_training_config, validate_config
 
@@ -297,10 +303,15 @@ def load_e1_1_pair(config: dict, selection: dict):
                 f"student-bound teacher {bound_teacher_ckpt}"
             )
         device = torch.device(config["device"])
-        teacher, data = load_resources(train_config, device)
-        verify_student_identity(
-            checkpoint.get("identity"), _identity(teacher, data), label="Student checkpoint"
-        )
+        if strict_source_provenance() or not isinstance(checkpoint.get("identity"), dict):
+            teacher, data = load_resources(train_config, device)
+            verify_student_identity(
+                checkpoint.get("identity"), _identity(teacher, data), label="Student checkpoint"
+            )
+        else:
+            teacher, data, _ = load_reevaluation_resources(
+                train_config, device, checkpoint["identity"]
+            )
         student = build_student_from_config(checkpoint["model_config"]).to(device)
         student.load_state_dict(checkpoint["state_dict"], strict=True)
         _set_eval(teacher)

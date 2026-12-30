@@ -1,0 +1,33 @@
+stage: evaluate
+experiment: e2_3
+dataset: cite5
+device: cuda:0
+teacher:
+  name: mfm
+  checkpoint: ../../../outputs/pretrain/mfm/main results/cite5/seed-42/checkpoints/scrna/jtwvi061/flow_model/epoch=199-step=9800.ckpt
+selection:
+  pinned_checkpoint: ../../../outputs/distill/source-nll-direct/main_results/mfm/cite5/fold-1/seed-42/checkpoints/best.pt
+  pinned_checkpoint_sha256: 28fe62b7a4115d819e2e18c485f6b644f9e9f1ce34466822327857b738bc0ff9
+evaluation:
+  seeds: [0]
+  time_indices: [1]
+  kde_bank_sizes: [1000]
+  mask_ratios: [0.25, 0.5, 0.75]
+  mask_mode: exhaustive
+  kde_bandwidth_count: unique
+  conditional_bandwidth_m_mode: effective
+  query_batch_size: 256
+  warmup_iters: 20
+  n_samples: 0
+  dtype: float32
+  source_split: all
+  reference_split: protocol
+  batch_size: 256
+  solver: euler_fixed
+  tolerance: 1.0e-05
+  max_nfe: 50000
+  ode_substeps: 100
+logging:
+  mode: disabled
+output:
+  dir: ../../../outputs/experiments/e2_3/mfm_cite5_example
