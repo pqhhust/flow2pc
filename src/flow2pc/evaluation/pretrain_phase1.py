@@ -22,7 +22,7 @@ def settings_for(method, profile, saved):
         settings.update(solver="euler_fixed", ode_substeps=100,
                         rollout_origin="earliest", batch_size=128)
     if method == "mmfm" and profile == "st":
-        settings.update(metric_space="raw", solver="rk4_global", ode_substeps=100,
+        settings.update(metric_space="raw", solver="euler_fixed", ode_substeps=100,
                         rollout_origin="earliest", batch_size=128)
     if method == "mfm" and profile == "arch":
         settings.update(metric_space="raw", solver="euler_fixed", ode_substeps=100,
@@ -42,24 +42,17 @@ def pretrain_settings_for(method, profile, saved, *, native=False):
         settings.update(seed=2026, batch_size=128, metric_space="raw",
                         solver="euler_fixed", ode_substeps=100,
                         rollout_origin="earliest")
-        if profile == "st":
-            settings["solver"] = "rk4_global"
         if profile == "gom":
             settings.update(transport_w2_population_policy="full",
                             raw_coordinates_float64=True)
         if native and profile.startswith(("cite", "multi", "eb")):
             settings.update(metric_space="teacher", rollout_origin="preceding_observed")
     elif method == "mmfm":
-        settings.update(seed=2026, batch_size=128, metric_space="dataset")
-        if profile == "beijing":
-            settings.update(solver="dopri5", tolerance=1e-5, max_nfe=50000,
-                            rollout_origin="earliest")
-        elif profile == "st":
-            settings.update(metric_space="raw", solver="rk4_global",
-                            ode_substeps=100, rollout_origin="earliest")
-        elif profile in ("cell_tracking", "knot", "lidar", "arch", "sphere"):
-            settings.update(solver="euler_fixed", ode_substeps=100,
-                            rollout_origin="earliest")
+        settings.update(seed=2026, batch_size=128, metric_space="dataset",
+                        solver="euler_fixed", ode_substeps=100,
+                        rollout_origin="earliest")
+        if profile == "st":
+            settings["metric_space"] = "raw"
     return settings_for(method, profile, settings)
 
 

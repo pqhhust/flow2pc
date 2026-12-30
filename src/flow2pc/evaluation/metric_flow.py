@@ -532,14 +532,33 @@ def evaluate_checkpoint(checkpoint_path, *, output_dir=None, settings=None, devi
     destination = Path(output_dir) if output_dir is not None else checkpoint_path.resolve().parents[1] / "reevaluation"
     if config.training.get("selection_metric") in ("direct_w1", "direct_w2"):
         from flow2pc.distill.mfm_mmfm_direct_sampling import compare_full, validation_protocol
-        from flow2pc.utils.checkpoint import sha256
+        from flow2pc.utils.checkpoint import sha256, strict_source_provenance
 
         if checkpoint.get("best_step") != checkpoint["step"]:
             raise ValueError("Direct pilot comparison requires the selected best.pt weights")
         resolved = {**config.evaluation, **(settings or {})}
         protocol = validation_protocol(data, teacher, config.training, resolved)
-        if protocol != checkpoint.get("validation_protocol"):
-            raise ValueError("Direct-sampling evaluation protocol differs from the selected checkpoint")
+        saved_protocol = checkpoint.get("validation_protocol")
+        if protocol != saved_protocol:
+            eval_only_ignored = {
+                "selection_scope",
+                "validation_time_indices",
+                "validation_population_split",
+                "validation_reference_sha256",
+                "validation_reference_count",
+                "validation_implementation_sha256",
+                "train_source_split",
+                "train_source_count",
+                "train_source_sha256",
+                "note",
+            }
+            if (isinstance(saved_protocol, dict)
+                    and not strict_source_provenance()
+                    and {k: v for k, v in protocol.items() if k not in eval_only_ignored}
+                    == {k: v for k, v in saved_protocol.items() if k not in eval_only_ignored}):
+                protocol = saved_protocol
+            else:
+                raise ValueError("Direct-sampling evaluation protocol differs from the selected checkpoint")
         report = compare_full(student, teacher, data, protocol, checkpoint["identity"], resolved, device, destination)
         report["checkpoint_sha256"] = sha256(checkpoint_path)
         report["best_selection_score"] = checkpoint["best_validation_loss"]

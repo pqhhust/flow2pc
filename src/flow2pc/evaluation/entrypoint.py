@@ -35,7 +35,7 @@ def _load_student(path, teacher, dataset, device, *, expected_step=None):
         raise ValueError("Expected the shared free-source HCLT checkpoint format")
     student = build_student(
         model["parents"],
-        {key: model[key] for key in ("num_latents", "time_embedding_dim", "time_feature_seed") if key in model},
+        {key: model[key] for key in ("num_latents", "time_embedding_dim", "time_feature_seed", "time_frequency_scale") if key in model},
         clamp_derivative=model.get("clamp_scale_derivative", False),
         time_order=model.get("time_order", 4),
     ).to(device)

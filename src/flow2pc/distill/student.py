@@ -24,13 +24,16 @@ def build_student_from_config(model_config):
         )
     if model_config["name"] != "hclt":
         raise ValueError(f"Unknown student: {model_config['name']}")
+    student_params = {
+        "num_latents": model_config["num_latents"],
+        "time_embedding_dim": model_config["time_embedding_dim"],
+        "time_feature_seed": model_config.get("time_feature_seed", 0),
+    }
+    if "time_frequency_scale" in model_config:
+        student_params["time_frequency_scale"] = model_config["time_frequency_scale"]
     return build_student(
         model_config["parents"],
-        {
-            "num_latents": model_config["num_latents"],
-            "time_embedding_dim": model_config["time_embedding_dim"],
-            "time_feature_seed": model_config.get("time_feature_seed", 0),
-        },
+        student_params,
         time_order=model_config["time_order"],
     )
 
@@ -59,7 +62,7 @@ def learn_topology(clouds, bins=32):
 
 
 def build_student(parents, params, *, clamp_derivative=False, time_order=4):
-    if set(params) - {"num_latents", "time_embedding_dim", "time_feature_seed"}:
+    if set(params) - {"num_latents", "time_embedding_dim", "time_feature_seed", "time_frequency_scale"}:
         raise ValueError(
             "Unsupported student settings; the recovered recipe is a dense Gaussian/Fourier HCLT"
         )
@@ -71,6 +74,7 @@ def build_student(parents, params, *, clamp_derivative=False, time_order=4):
         time_conditioning="fourier",
         time_embedding_dim=params.get("time_embedding_dim", 32),
         time_feature_seed=params.get("time_feature_seed", 0),
+        time_frequency_scale=float(params.get("time_frequency_scale", 1.0)),
         fourier_zero_center=False,
     )
 
@@ -169,4 +173,6 @@ def student_config(settings, data, seed):
             if settings.get("topology") == "balanced"
             else "gaussian_mutual_information",
         )
+        if float(settings.get("time_frequency_scale", 1.0)) != 1.0:
+            config["time_frequency_scale"] = float(settings["time_frequency_scale"])
     return config

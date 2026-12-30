@@ -1196,9 +1196,17 @@ def _run_metric(config):
                 cell_tracking_full_mask=training.get("rollout_protocol") == "cell_tracking_full_mask")
         if training["selection_metric"] == "student_ode_rollout":
             validation_protocol["selection"] = "student_ode_rollout_metric"
+    direct_teacher_targets = None
     if training.get("selection_metric") in ("direct_w1", "direct_w2"):
-        from flow2pc.distill.mfm_mmfm_direct_sampling import validation_protocol as direct_protocol
+        from flow2pc.distill.mfm_mmfm_direct_sampling import (
+            build_teacher_ode_train_targets,
+            validation_protocol as direct_protocol,
+        )
         validation_protocol = direct_protocol(data, teacher, training, config.evaluation)
+        if validation_protocol.get("selection_scope") == "teacher_ode_train":
+            direct_teacher_targets = build_teacher_ode_train_targets(
+                teacher, data, validation_protocol, config.evaluation, device
+            )
     source_rng = None
     source_validation = None
     source_density_protocol = None
@@ -1391,7 +1399,8 @@ def _run_metric(config):
                     if is_direct_selection:
                         from flow2pc.distill.mfm_mmfm_direct_sampling import validate_direct
                         initial_score, initial_direct = validate_direct(
-                            student, data, validation_protocol, device)
+                            student, data, validation_protocol, device,
+                            teacher_targets=direct_teacher_targets)
                     else:
                         initial_direct = None
                     atomic_json(output / "validation_initial.json", {
@@ -1465,7 +1474,9 @@ def _run_metric(config):
                         )
                     if validation_protocol["selection"] in ("direct_w1", "direct_w2"):
                         from flow2pc.distill.mfm_mmfm_direct_sampling import validate_direct
-                        selection_score, direct_report = validate_direct(student, data, validation_protocol, device)
+                        selection_score, direct_report = validate_direct(
+                            student, data, validation_protocol, device,
+                            teacher_targets=direct_teacher_targets)
                         atomic_json(output / "validation_direct.json", {
                             "checkpoint_step": step, "selection_score": selection_score,
                             "protocol": validation_protocol, **direct_report,
