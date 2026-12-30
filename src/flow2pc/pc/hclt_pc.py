@@ -64,6 +64,7 @@ class TimeDependentHCLTPC(ProbabilisticCircuit):
         time_conditioning: str = "polynomial",
         time_embedding_dim: int = 16,
         time_feature_seed: int = 0,
+        time_frequency_scale: float = 1.0,
         leaf_distribution: str = "gaussian",
         leaf_components: int = 1,
         num_categories: int = 256,
@@ -80,6 +81,8 @@ class TimeDependentHCLTPC(ProbabilisticCircuit):
             raise ValueError("time_conditioning must be 'polynomial' or 'fourier'")
         if time_embedding_dim < 2 or time_embedding_dim % 2:
             raise ValueError("time_embedding_dim must be a positive even integer")
+        if time_frequency_scale <= 0:
+            raise ValueError("time_frequency_scale must be positive")
         if leaf_distribution not in ("gaussian", "gaussian-mixture", "categorical"):
             raise ValueError(
                 "leaf_distribution must be 'gaussian', 'gaussian-mixture', "
@@ -101,6 +104,7 @@ class TimeDependentHCLTPC(ProbabilisticCircuit):
         self.time_conditioning = time_conditioning
         self.time_embedding_dim = time_embedding_dim
         self.time_feature_seed = time_feature_seed
+        self.time_frequency_scale = float(time_frequency_scale)
         self.leaf_distribution = leaf_distribution
         self.leaf_components = leaf_components
         self.num_categories = num_categories
@@ -176,13 +180,13 @@ class TimeDependentHCLTPC(ProbabilisticCircuit):
             # Match the fixed Gaussian Fourier feature layer used by PICs. The
             # cosine branch is centered so every feature is zero at t=0 and
             # the PC path therefore starts at exactly N(0, I).
-            self.register_buffer(
-                "time_frequencies",
-                torch.randn(
-                    time_embedding_dim // 2,
-                    generator=torch.Generator().manual_seed(time_feature_seed),
-                ),
+            freqs = torch.randn(
+                time_embedding_dim // 2,
+                generator=torch.Generator().manual_seed(time_feature_seed),
             )
+            if self.time_frequency_scale != 1.0:
+                freqs = freqs * self.time_frequency_scale
+            self.register_buffer("time_frequencies", freqs)
             num_time_features = time_embedding_dim
         else:
             self.register_buffer(

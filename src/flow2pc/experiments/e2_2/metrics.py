@@ -1,10 +1,11 @@
 """E2.2: Conditional Inference Efficiency (Table 4) benchmark and aggregation.
 
-Per backbone (`MFM`, `MMFM`, `OTP-FM`, `ALI-CFM`) three methods answer p_hat_t(x_U | x_O) at
+Per backbone (`MFM`, `MMFM`, `OTP-FM`, `ALI-CFM`) two methods answer p_hat_t(x_U | x_O) at
 held-out times t on every held-out real point X_real(t):
   1. `{Teacher} + Cond. KDE (1k)`   (Teacher ODE sample bank, M = 1,000)
-  2. `{Teacher} + Cond. KDE (10k)`  (M = 10,000; speedup reference)
-  3. `{Teacher} + Flow2PC`          (exact circuit conditioning, no ODE)
+  2. `{Teacher} + Flow2PC`          (exact circuit conditioning, no ODE)
+
+The 1k KDE is the speedup reference.
 
 Task 1 = conditional mean (Cond. RMSE / MAE, Infer. latency); Task 2 = 100 conditional
 samples per point (Sampling time). Errors are aggregated hierarchically: mean over masks in
@@ -265,7 +266,7 @@ def benchmark_conditional_queries(
     seeds: Sequence[int] = (0, 1, 2, 3, 4),
     *,
     n_samples: int = 0,
-    kde_bank_sizes: Sequence[int] = (1_000, 10_000),
+    kde_bank_sizes: Sequence[int] = (1_000,),
     mask_ratios: Sequence[float] = (0.25, 0.50, 0.75),
     masks_per_ratio: int = 5,
     exhaustive_mask_limit: int = 10,
@@ -285,8 +286,12 @@ def benchmark_conditional_queries(
     """Run E2.2 and return `raw`, `per_seed`, `by_ratio`, `summary_detailed`, `table` rows."""
     if not bundles or not times or not seeds:
         raise ValueError("bundles, times and seeds must be nonempty")
-    if not kde_bank_sizes or any(int(m) < 2 for m in kde_bank_sizes):
-        raise ValueError("kde_bank_sizes must contain integers >= 2")
+    if (
+        len(kde_bank_sizes) != 1
+        or type(kde_bank_sizes[0]) is not int
+        or kde_bank_sizes[0] != 1000
+    ):
+        raise ValueError("E2.2 kde_bank_sizes must contain only 1000")
     if bandwidth_m_mode not in BANDWIDTH_M_MODES:
         raise ValueError(f"bandwidth_m_mode must be one of {BANDWIDTH_M_MODES}")
     for name, value in (
@@ -784,7 +789,7 @@ def run_dummy_demo(
     n_samples: int = 512,
     seeds: Sequence[int] = (0, 1, 2, 3, 4),
     times: Sequence[float] = (1.0,),
-    kde_bank_sizes: Sequence[int] = (1_000, 10_000),
+    kde_bank_sizes: Sequence[int] = (1_000,),
     mask_ratios: Sequence[float] = (0.25, 0.50, 0.75),
     masks_per_ratio: int = 5,
     exhaustive_mask_limit: int = 10,

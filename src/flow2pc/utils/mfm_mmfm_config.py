@@ -54,6 +54,7 @@ def validate_resume_training(checkpoint, training):
                 "direct_report_seeds": [2026, 2027, 2028],
                 "direct_validation_bank": None,
                 "direct_validation_bank_seed": 2025,
+                "direct_selection_scope": "observed_validation",
                 "min_selection_step": 1,
                 "early_validate_every": 250, "early_validate_until": 0,
                 "validate_initial": False, "validate_every": 1000,
@@ -185,6 +186,7 @@ def validate_config(config):
             "num_components",
             "time_order",
             "time_embedding_dim",
+            "time_frequency_scale",
             "topology",
             "topology_samples",
         },
@@ -218,6 +220,7 @@ def validate_config(config):
             "direct_report_seeds",
             "direct_validation_bank",
             "direct_validation_bank_seed",
+            "direct_selection_scope",
             "min_selection_step",
             "lr_schedule",
             "min_lr_ratio",
@@ -308,6 +311,8 @@ def validate_config(config):
                 or config.training.get("validation_scope") != "observed_rows"
                 or config.training.get("validation_population_metrics") is not False):
             raise ValueError("Direct selection requires HCLT, seed 42 and observed-row diagnostics without population rollouts")
+        if config.training.get("direct_selection_scope", "observed_validation") != "observed_validation":
+            raise ValueError("direct_selection_scope must be observed_validation; heldout_legacy selection was removed")
         if config.evaluation.get("metric_space") not in ("teacher", "dataset"):
             raise ValueError("Direct-W1 pilot requires its teacher's metric coordinate space")
         if (config.training.get("selection_metric") == "direct_w2"
@@ -424,6 +429,9 @@ def validate_config(config):
     embedding = int(config.student.get("time_embedding_dim", 64))
     if embedding < 2 or embedding % 2:
         raise ValueError("time_embedding_dim must be positive and even")
+    freq_scale = float(config.student.get("time_frequency_scale", 1.0))
+    if freq_scale <= 0:
+        raise ValueError("time_frequency_scale must be positive")
     if config.wandb.get("mode", "disabled") not in ("disabled", "offline", "online"):
         raise ValueError("wandb.mode must be disabled, offline, or online")
     if config.evaluation.get("decode_images") and config.dataset["name"] != "afhq":

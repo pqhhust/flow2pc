@@ -263,16 +263,25 @@ def validation_protocol(data, teacher, training, evaluation):
                 or any(not len(data.validation_marginals[i]) for i in indices)):
             raise ValueError("Cell Tracking direct W1 requires 115 observed frames and five validation masks")
         _, space = _metric_transform(data, evaluation)
+        samples = int(training.get("direct_validation_samples", 512))
+        train_source = fixed_subset(data.train_marginals[0].flatten(1), samples, 1234)
         return {"version": 1, "selection": "direct_w1", "method": "mmfm" if teacher.metadata.get("method") == "mmfm" else "mfm",
-                "profile": "cell_tracking", "time_indices": indices, "metric_space": "dataset",
-                "space": space, "population_split": "validation", "samples": int(training.get("direct_validation_samples", 512)),
+                "profile": "cell_tracking", "selection_scope": "teacher_ode_train",
+                "time_indices": indices, "metric_space": "dataset",
+                "space": space, "population_split": "validation", "samples": samples,
+                "train_source_split": "train_marginals[0]",
+                "train_source_count": len(train_source),
+                "train_source_sha256": tensor_identity(train_source),
                 "seeds": training.get("direct_validation_seeds", VALIDATION_SEEDS),
                 "report_seeds": training.get("direct_report_seeds", REPORT_SEEDS),
                 "batch_size": int(evaluation.get("batch_size", 128)),
                 "reference_sha256": {str(i): tensor_identity(data.validation_marginals[i].flatten(1)) for i in indices},
                 "source_sha256": tensor_identity(data.validation_marginals[0].flatten(1)),
                 "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100},
-                "note": "Mean direct PC W1 on five observed validation masks selects checkpoints; not an independent test"}
+                "note": (
+                    "Teacher-ODE rolled out from train_marginals[0] selects checkpoints (Method A); "
+                    "validation_marginals remain untouched until final test evaluation"
+                )}
     if dataset_tag(data) == "gom":
         return _gom_validation_protocol(data, teacher, training, evaluation)
     if dataset_tag(data) == "beijing" and training.get("selection_metric") == "direct_w2":
@@ -387,6 +396,9 @@ def validation_protocol(data, teacher, training, evaluation):
     if len(data.train_marginals[target]):
         raise ValueError("Temporal holdout must have no training rows")
     count = training.get("direct_validation_samples", 512)
+    selection_scope = training.get("direct_selection_scope", "observed_validation")
+    if selection_scope != "observed_validation":
+        raise ValueError("direct_selection_scope must be observed_validation; heldout_legacy selection was removed")
     reference = data.marginals[target].flatten(1)
     source = data.marginals[source_index].flatten(1)
     if len(reference) < count or not len(source):
@@ -394,6 +406,7 @@ def validation_protocol(data, teacher, training, evaluation):
     _, space = _metric_transform(data, evaluation)
     protocol = {
         "version": 2 if synthetic_midpoint else 1, "selection": "direct_w1", "method": method,
+        "selection_scope": selection_scope,
         "time_indices": [target], "source_index": source_index,
         "model_times": [float(t) for t in data.times],
         "physical_times": data.source_info.get("physical_times"),
@@ -407,20 +420,24 @@ def validation_protocol(data, teacher, training, evaluation):
         "reference_sha256": tensor_identity(reference),
         "source_sha256": tensor_identity(source),
         "source_count": len(source), "reference_count": len(reference),
-        "teacher_solver": {"solver": evaluation.get("solver", "rk4"),
-                           "ode_substeps": evaluation.get("ode_substeps", 16),
+        "teacher_solver": {"solver": evaluation.get("solver", "euler_fixed"),
+                           "ode_substeps": evaluation.get("ode_substeps", 100),
                            "tolerance": evaluation.get("tolerance", 1e-5),
                            "max_nfe": evaluation.get("max_nfe", 50000)},
-        "note": "Temporal holdout selects checkpoints and trials; tuning, not an independent test",
+        "note": (
+            "Observed-time validation rows select checkpoints (test-blind Method B); "
+            "temporal holdout is untouched during training and reported only in final evaluation"
+        ),
     }
+    protocol.update(_observed_validation_protocol_fields(data))
     if eb:
         protocol["physical_time_labels"] = list(data.source_info.get("labels", []))
     if st:
-        solver = ("euler_fixed", 16) if method == "mmfm" else ("rk4_global", 100)
+        allowed_solvers = {("euler_fixed", 100), ("euler_fixed", 16) if method == "mmfm" else ("rk4_global", 100)}
         if (evaluation.get("metric_space") != "dataset" or space != "raw_feature_coordinates"
-                or (evaluation.get("solver"), evaluation.get("ode_substeps")) != solver
+                or (evaluation.get("solver"), evaluation.get("ode_substeps")) not in allowed_solvers
                 or evaluation.get("raw_coordinates_float64") is not True):
-            raise ValueError("ST U3 direct-W1 requires raw coordinates and the method's recorded teacher solver")
+            raise ValueError("ST U3 direct-W1 requires raw coordinates and euler_fixed(100) or recorded teacher solver")
         protocol["physical_time_labels"] = list(data.source_info.get("labels", []))
         protocol["raw_coordinates_float64"] = True
         protocol["teacher_source"] = "full_initial_marginal"
@@ -428,7 +445,10 @@ def validation_protocol(data, teacher, training, evaluation):
         protocol["validation_implementation_sha256"] = sha256(Path(__file__))
         protocol["metric_statistics_scope"] = f"raw {profile} coordinates bound to the saved seed-42 snapshot"
         protocol["source_policy"] = "full earliest observed marginal; no trajectory pairing"
-        protocol["note"] = f"{profile.title()} midpoint selects checkpoints and trials; the full report reuses tuning data and is not an independent test"
+        protocol["note"] = (
+            f"Observed-time {profile.title()} validation rows select checkpoints (test-blind Method B); "
+            "midpoint holdout is untouched during training and reported only in final evaluation"
+        )
         if "legacy_teacher_compatibility" in locals():
             protocol["teacher_compatibility"] = legacy_teacher_compatibility
             protocol["note"] += "; historical MFM source fingerprint is unavailable and the pinned legacy compatibility record is used"
@@ -476,9 +496,14 @@ def _lidar_validation_protocol(data, teacher, training, evaluation):
     if space != "raw_feature_coordinates":
         raise ValueError("LiDAR direct-W1 must use original scene coordinates")
     source, reference = (rows.flatten(1) for rows in data.validation_marginals)
+    train_source = fixed_subset(data.train_marginals[0].flatten(1), 500, 1234)
     return {
         "version": 1, "selection": "direct_w1", "method": method, "profile": "lidar",
+        "selection_scope": "teacher_ode_train",
         "population_split": "validation", "time_indices": [1], "source_index": 0,
+        "train_source_split": "train_marginals[0]",
+        "train_source_count": len(train_source),
+        "train_source_sha256": tensor_identity(train_source),
         "model_times": [0.0, 1.0], "physical_times": None,
         "physical_time_units": info["physical_time_units"],
         "time_transform": info["time_transform"], "snapshot_identity": info["identity"],
@@ -492,7 +517,10 @@ def _lidar_validation_protocol(data, teacher, training, evaluation):
         "source_count": len(source), "reference_count": len(reference),
         "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100},
         "validation_implementation_sha256": sha256(Path(__file__)),
-        "note": "Observed LiDAR endpoint validation rows select checkpoints and trials; not an independent test",
+        "note": (
+            "Teacher-ODE rolled out from train_marginals[0] selects checkpoints (Method A); "
+            "the 500 validation_marginals[1] rows remain untouched until final test evaluation"
+        ),
     }
 
 
@@ -597,11 +625,164 @@ def _cell_tracking_compare_full(student, teacher, data, protocol, teacher_data_i
             "student_minus_teacher": score - teacher_mean, "note": protocol["note"]}
 
 
+def _observed_validation_protocol_fields(data):
+    """Build test-blind Method B metadata bound strictly to t>0 observed-time validation rows."""
+    observed = [i for i in data.observed_indices if i != 0]
+    if not observed or any(not len(data.validation_marginals[i]) for i in observed):
+        raise ValueError(
+            "Method B (observed_validation) direct selection requires non-empty "
+            "validation_marginals at every t>0 observed timepoint"
+        )
+    return {
+        "validation_time_indices": observed,
+        "validation_population_split": "validation",
+        "validation_reference_sha256": {
+            str(i): tensor_identity(data.validation_marginals[i].flatten(1))
+            for i in observed
+        },
+        "validation_reference_count": {
+            str(i): len(data.validation_marginals[i])
+            for i in observed
+        },
+    }
+
+
 @torch.no_grad()
-def validate_direct(student, data, protocol, device):
-    """Only PC samples and references; no teacher call and no ODE dependency."""
-    if protocol.get("profile") == "cell_tracking":
-        return _cell_tracking_validate(student, data, protocol, device, protocol["seeds"])
+def build_teacher_ode_train_targets(teacher, data, protocol, evaluation, device):
+    """Roll out frozen teacher ODE once strictly from train_marginals[0] for test-blind selection."""
+    if protocol.get("selection_scope") != "teacher_ode_train":
+        raise ValueError("Teacher-ODE train targets require selection_scope == teacher_ode_train")
+    src = fixed_subset(
+        data.train_marginals[0].flatten(1),
+        int(protocol["train_source_count"]),
+        1234,
+    )
+    if tensor_identity(src) != protocol["train_source_sha256"]:
+        raise ValueError("Training source population for Teacher-ODE selection changed")
+    solver_cfg = {
+        **evaluation,
+        **protocol["teacher_solver"],
+        "batch_size": int(protocol["batch_size"]),
+    }
+    times = data.times.to(device=device, dtype=src.dtype)
+    with evaluation_seed(1234, device):
+        paths = _rollout(teacher.velocity, src.to(device), times, solver_cfg)
+    targets = {int(i): paths[int(i)].detach().cpu() for i in protocol["time_indices"]}
+    for i, pts in targets.items():
+        if pts.shape != src.shape or not torch.isfinite(pts).all():
+            raise FloatingPointError(f"Teacher-ODE train rollout returned invalid points at index {i}")
+    return targets
+
+
+@torch.no_grad()
+def _validate_teacher_ode_direct(student, teacher_targets, data, protocol, device):
+    """Score DirectPC against precomputed TeacherODE_train(t) without reading validation_marginals."""
+    indices = [int(i) for i in protocol["time_indices"]]
+    if not isinstance(teacher_targets, dict) or any(i not in teacher_targets for i in indices):
+        raise ValueError("Missing precomputed Teacher-ODE train targets for direct selection")
+    transform, space = _metric_transform(data, protocol)
+    transformed_targets = {i: transform(teacher_targets[i]) for i in indices}
+    previous = student.training
+    student.eval()
+    try:
+        rows = []
+        for seed in protocol["seeds"]:
+            per_time = {}
+            for index in indices:
+                ref = transformed_targets[index]
+                sample_seed = seed * 1000 + index if len(indices) > 1 else seed
+                predicted = _sample(
+                    student, len(ref), data.times[index],
+                    protocol["batch_size"], sample_seed, device,
+                )
+                if predicted.shape != teacher_targets[index].shape:
+                    raise FloatingPointError("Direct PC sampling shape differs from Teacher-ODE target")
+                value = emd(ref, transform(predicted), order=1)
+                if not math.isfinite(value) or value < 0:
+                    raise FloatingPointError(f"Invalid Teacher-ODE direct W1 at index {index}")
+                per_time[str(index)] = value
+            rows.append({
+                "seed": seed,
+                "w1": fmean(per_time.values()),
+                "per_time_w1": per_time,
+            })
+        scores = [row["w1"] for row in rows]
+        if not scores or any(not math.isfinite(x) or x < 0 for x in scores):
+            raise FloatingPointError("Invalid Teacher-ODE direct validation W1")
+        return fmean(scores), {
+            "mean": fmean(scores),
+            "std": pstdev(scores),
+            "replicates": rows,
+            "space": space,
+            "selection_scope": "teacher_ode_train",
+            "time_indices": indices,
+        }
+    finally:
+        student.train(previous)
+
+
+@torch.no_grad()
+def _validate_observed_direct(student, data, protocol, device, *, order=1):
+    """Test-blind Method B: macro-mean direct PC W_p on t>0 observed timesteps' validation splits."""
+    indices = list(protocol["validation_time_indices"])
+    expected_observed = [i for i in data.observed_indices if i != 0]
+    if (indices != expected_observed
+            or any(
+                tensor_identity(data.validation_marginals[i].flatten(1))
+                != protocol["validation_reference_sha256"][str(i)]
+                for i in indices
+            )):
+        raise ValueError("Observed-time validation populations changed")
+    transform, space = _metric_transform(data, protocol)
+    metric = "w2" if order == 2 else "w1"
+    previous = student.training
+    student.eval()
+    try:
+        rows = []
+        for seed in protocol["seeds"]:
+            per_time = {}
+            sample_counts = {}
+            for index in indices:
+                reference = data.validation_marginals[index].flatten(1)
+                target = fixed_subset(reference, protocol["samples"], seed + 10001 + index)
+                student_count = max(len(target), int(protocol["samples"]))
+                predicted = _sample(
+                    student, student_count, data.times[index],
+                    protocol["batch_size"], seed * 1000 + index, device,
+                )
+                if predicted.shape[1:] != target.shape[1:]:
+                    raise FloatingPointError("Direct PC sampling dimension differs from validation data")
+                value = emd(transform(target), transform(predicted), order=order)
+                if not math.isfinite(value) or value < 0:
+                    raise FloatingPointError(f"Invalid observed-validation direct {metric.upper()} at index {index}")
+                per_time[str(index)] = value
+                sample_counts[str(index)] = {"target": len(target), "student": student_count}
+            rows.append({
+                "seed": seed,
+                metric: fmean(per_time.values()),
+                f"per_time_{metric}": per_time,
+                "sample_counts": sample_counts,
+            })
+        scores = [row[metric] for row in rows]
+        if not scores or any(not math.isfinite(x) or x < 0 for x in scores):
+            raise FloatingPointError(f"Invalid observed-validation direct {metric.upper()}")
+        return fmean(scores), {
+            "mean": fmean(scores),
+            "std": pstdev(scores),
+            "replicates": rows,
+            "space": space,
+            "selection_scope": "observed_validation",
+            "validation_time_indices": indices,
+        }
+    finally:
+        student.train(previous)
+
+
+@torch.no_grad()
+def validate_direct(student, data, protocol, device, *, teacher_targets=None):
+    """Test-blind direct selection: observed_validation (t>0), teacher_ode_train, or Knot bank."""
+    if protocol.get("selection_scope") == "teacher_ode_train":
+        return _validate_teacher_ode_direct(student, teacher_targets, data, protocol, device)
     if dataset_tag(data) == "gom":
         return _gom_validate_direct(student, data, protocol, device)
     if dataset_tag(data) == "beijing" and protocol.get("selection") == "direct_w2":
@@ -612,28 +793,9 @@ def validate_direct(student, data, protocol, device):
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             return _validate_knot_direct(student, data, protocol, device)
-    _, reference = _inputs(data, protocol)
-    transform, space = _metric_transform(data, protocol)
-    previous = student.training
-    student.eval()
-    try:
-        records = []
-        for seed in protocol["seeds"]:
-            target = fixed_subset(reference, protocol["samples"], seed + 10001)
-            predicted = _sample(student, len(target), data.times[protocol["time_indices"][0]],
-                                protocol["batch_size"], seed, device)
-            if predicted.shape != target.shape:
-                raise FloatingPointError("Direct PC sampling dimension differs from holdout data")
-            value = emd(transform(target), transform(predicted))
-            records.append({"seed": seed, "w1": value, "reference_count": len(target),
-                            "sample_count": len(predicted), "reference_sha256": tensor_identity(target)})
-        values = [row["w1"] for row in records]
-        if not values or not all(math.isfinite(x) and x >= 0 for x in values):
-            raise FloatingPointError("Invalid direct validation W1")
-        return fmean(values), {"mean": fmean(values), "std": pstdev(values),
-                              "replicates": records, "space": space}
-    finally:
-        student.train(previous)
+    if protocol.get("selection_scope") != "observed_validation":
+        raise ValueError("Held-out direct selection was removed; protocol must use observed_validation or teacher_ode_train")
+    return _validate_observed_direct(student, data, protocol, device, order=1)
 
 
 @torch.no_grad()
@@ -751,7 +913,7 @@ def _baseline(teacher, data, protocol, teacher_data_identity, evaluation, direct
 @torch.no_grad()
 def compare_full(student, teacher, data, protocol, teacher_data_identity, evaluation, device, output):
     """Serialize full OT globally; cache teacher, score all references and PC points."""
-    if protocol.get("profile") == "knot" and protocol.get("method") == "mmfm":
+    if protocol.get("profile") == "knot":
         transform, space = _metric_transform(data, protocol)
         rows = []
         for seed in protocol["report_seeds"]:
@@ -763,15 +925,39 @@ def compare_full(student, teacher, data, protocol, teacher_data_identity, evalua
                 per_time[str(index)] = emd(transform(reference), transform(predicted))
             rows.append({"seed": seed, "w1": fmean(per_time.values()), "per_time_w1": per_time})
         scores = [row["w1"] for row in rows]
+        test_bank = make_knot_bank(seed=2026, samples_per_time=240)
+        test_rows = []
+        for seed in protocol["report_seeds"]:
+            per_time = {}
+            for index in protocol["time_indices"]:
+                reference = torch.as_tensor(test_bank["marginals"][index], dtype=torch.float64)
+                predicted = _sample(student, len(reference), data.times[index],
+                                    protocol["batch_size"], seed * 1000 + index + 500000, device)
+                per_time[str(index)] = emd(transform(reference), transform(predicted))
+            test_rows.append({"seed": seed, "w1": fmean(per_time.values()), "per_time_w1": per_time})
+        test_scores = [row["w1"] for row in test_rows]
         return {"schema_version": 1, "student_selection": "direct_w1",
                 "selection_protocol": protocol, "teacher_data_identity": teacher_data_identity,
-                "method": "mmfm", "space": space, "comparison_population_split": "all",
+                "method": protocol["method"], "space": space, "comparison_population_split": "all",
                 "teacher": {"status": "pending_phase1_reevaluation",
-                            "reason": evaluation["phase1_teacher_pending_reason"]},
+                            "reason": evaluation.get(
+                                "phase1_teacher_pending_reason",
+                                "Independent analytic Knot benchmark evaluates teacher separately",
+                            )},
                 "student_direct": {"mean_w1": fmean(scores), "std_w1": pstdev(scores),
                                    "replicates": rows},
+                "independent_test_bank": {
+                    "seed": 2026,
+                    "samples_per_time": 240,
+                    "content_sha256": knot_bank_content_sha256(
+                        test_bank["marginals"], test_bank["physical_times"], test_bank["model_times"]
+                    ),
+                    "mean_w1": fmean(test_scores),
+                    "std_w1": pstdev(test_scores),
+                    "replicates": test_rows,
+                },
                 "student_minus_teacher": None,
-                "note": "Full observed Knot populations; independent bank selects the checkpoint"}
+                "note": "Observed Knot seed-42 report plus independent seed-2026 test bank (240 pts/time); seed-2025 bank selects the checkpoint"}
     if protocol.get("profile") == "cell_tracking":
         return _cell_tracking_compare_full(student, teacher, data, protocol, teacher_data_identity,
                                            device, evaluation)
@@ -861,7 +1047,11 @@ def _gom_validation_protocol(data, teacher, training, evaluation):
     _, space = _metric_transform(data, evaluation)
     if space != "raw_feature_coordinates":
         raise ValueError("GoM metric must use raw feature coordinates")
-    return {"version": 1, "selection": f"direct_{metric}", "method": method,
+    selection_scope = training.get("direct_selection_scope", "observed_validation")
+    if selection_scope != "observed_validation":
+        raise ValueError("direct_selection_scope must be observed_validation; heldout_legacy selection was removed")
+    protocol = {"version": 1, "selection": f"direct_{metric}", "method": method,
+            "selection_scope": selection_scope,
             "time_indices": GOM_HOLDOUTS, "source_indices": {str(k): v for k, v in source_indices.items()},
             "model_times": [float(t) for t in data.times],
             "physical_times": data.source_info.get("physical_times"),
@@ -875,7 +1065,12 @@ def _gom_validation_protocol(data, teacher, training, evaluation):
             "marginal_sha256": {str(i): tensor_identity(data.marginals[i].flatten(1)) for i in range(9)},
             "teacher_solver": {"solver": "euler_fixed", "ode_substeps": 100,
                                "max_nfe": evaluation.get("max_nfe", 50000)},
-            "note": "Four temporal holdouts select checkpoints and trials; tuning, not independent test"}
+            "note": (
+                "Observed-time validation rows select checkpoints (test-blind Method B); "
+                "four GoM temporal holdouts are untouched during training and reported only in final evaluation"
+            )}
+    protocol.update(_observed_validation_protocol_fields(data))
+    return protocol
 
 
 def _gom_inputs(data, protocol):
@@ -887,26 +1082,9 @@ def _gom_inputs(data, protocol):
 
 @torch.no_grad()
 def _gom_validate_direct(student, data, protocol, device):
-    values = _gom_inputs(data, protocol)
-    transform, space = _metric_transform(data, protocol)
-    metric, order = "w2", 2
-    previous = student.training
-    student.eval()
-    try:
-        rows = []
-        for seed in protocol["seeds"]:
-            per_time = {}
-            for i in GOM_HOLDOUTS:
-                predicted = _sample(student, 111, data.times[i], protocol["batch_size"], seed + i, device)
-                per_time[str(i)] = emd(transform(values[i]), transform(predicted), order=order)
-            rows.append({"seed": seed, metric: fmean(per_time.values()), f"per_time_{metric}": per_time})
-        scores = [row[metric] for row in rows]
-        if any(not math.isfinite(x) or x < 0 for x in scores):
-            raise FloatingPointError("Invalid GoM direct selection score")
-        return fmean(scores), {"mean": fmean(scores), "std": pstdev(scores),
-                               "replicates": rows, "space": space}
-    finally:
-        student.train(previous)
+    if protocol.get("selection_scope") != "observed_validation":
+        raise ValueError("GoM held-out direct selection was removed; protocol must use observed_validation")
+    return _validate_observed_direct(student, data, protocol, device, order=2)
 
 
 def _gom_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):
@@ -1006,7 +1184,7 @@ def _beijing_validation_protocol(data, teacher, training, evaluation):
             or evaluation.get("metric_space") != "dataset"
             or evaluation.get("raw_coordinates_float64") is not True
             or evaluation.get("transport_w2_population_policy") != "truncate"
-            or (evaluation.get("solver") != ("euler_fixed" if evaluation.get("phase2_match_phase1_solver") else "dopri5"))
+            or evaluation.get("solver") not in ("euler_fixed", "dopri5")
             or (evaluation.get("solver") == "dopri5" and evaluation.get("tolerance") != 1e-5)
             or (evaluation.get("solver") == "euler_fixed" and evaluation.get("ode_substeps") != 100)):
         raise ValueError("Beijing direct W2 requires the saved 1D seed-42/four-holdout raw-coordinate protocol")
@@ -1028,7 +1206,11 @@ def _beijing_validation_protocol(data, teacher, training, evaluation):
     _, space = _metric_transform(data, evaluation)
     if space != "raw_feature_coordinates":
         raise ValueError("Beijing direct W2 needs raw feature coordinates")
-    return {"version": 1, "selection": "direct_w2", "method": method,
+    selection_scope = training.get("direct_selection_scope", "observed_validation")
+    if selection_scope != "observed_validation":
+        raise ValueError("direct_selection_scope must be observed_validation; heldout_legacy selection was removed")
+    protocol = {"version": 1, "selection": "direct_w2", "method": method,
+            "selection_scope": selection_scope,
             "time_indices": BEIJING_HOLDOUTS, "source_index": 0,
             "model_times": [float(x) for x in data.times],
             "physical_times": data.source_info.get("physical_times"),
@@ -1044,10 +1226,15 @@ def _beijing_validation_protocol(data, teacher, training, evaluation):
             "source_count": len(source),
             "reference_count": {str(i): len(data.marginals[i]) for i in BEIJING_HOLDOUTS},
             "teacher_solver": ({"solver": "euler_fixed", "ode_substeps": 100,
-                                "max_nfe": evaluation.get("max_nfe", 50000)} if evaluation.get("phase2_match_phase1_solver") else
+                                "max_nfe": evaluation.get("max_nfe", 50000)} if evaluation.get("solver") == "euler_fixed" else
                                {"solver": "dopri5", "tolerance": 1e-5,
                                 "max_nfe": evaluation.get("max_nfe", 50000)}),
-            "note": "Four holdouts select checkpoints and trials; tuning, not an independent test"}
+            "note": (
+                "Observed-time validation rows select checkpoints (test-blind Method B); "
+                "four Beijing temporal holdouts are untouched during training and reported only in final evaluation"
+            )}
+    protocol.update(_observed_validation_protocol_fields(data))
+    return protocol
 
 
 def _beijing_inputs(data, protocol):
@@ -1061,28 +1248,9 @@ def _beijing_inputs(data, protocol):
 
 @torch.no_grad()
 def _beijing_validate_direct(student, data, protocol, device):
-    source, references = _beijing_inputs(data, protocol)
-    transform, space = _metric_transform(data, protocol)
-    previous = student.training
-    student.eval()
-    try:
-        rows = []
-        for seed in protocol["seeds"]:
-            by_time = {}
-            for i in BEIJING_HOLDOUTS:
-                target = fixed_subset(references[i], protocol["samples"], seed + 10001 + i)
-                predicted = _sample(student, min(len(source), len(target)), data.times[i],
-                                    protocol["batch_size"], seed + i, device)
-                n = min(len(target), len(predicted))
-                by_time[str(i)] = emd(transform(target[:n]), transform(predicted[:n]), order=2)
-            rows.append({"seed": seed, "w2": fmean(by_time.values()), "per_time_w2": by_time})
-        scores = [r["w2"] for r in rows]
-        if any(not math.isfinite(x) or x < 0 for x in scores):
-            raise FloatingPointError("Invalid Beijing direct W2")
-        return fmean(scores), {"mean": fmean(scores), "std": pstdev(scores),
-                               "replicates": rows, "space": space}
-    finally:
-        student.train(previous)
+    if protocol.get("selection_scope") != "observed_validation":
+        raise ValueError("Beijing held-out direct selection was removed; protocol must use observed_validation")
+    return _validate_observed_direct(student, data, protocol, device, order=2)
 
 
 def _beijing_teacher_baseline(teacher, data, protocol, teacher_data_identity, evaluation, directory, device):

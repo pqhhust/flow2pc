@@ -10,7 +10,7 @@ BANDWIDTH_M_MODES = ("effective", "nominal", "cv")
 
 DEFAULTS = {
     "seeds": [0, 1, 2, 3, 4],
-    "kde_bank_sizes": [1000, 10000],
+    "kde_bank_sizes": [1000],
     "mask_ratios": [0.25, 0.50, 0.75],
     # K: number of random masks per distinct |O| when C(D, |O|) > exhaustive_mask_limit.
     "masks_per_ratio": 5,
@@ -70,11 +70,11 @@ def resolve(value: dict) -> dict:
     bank_sizes = result["kde_bank_sizes"]
     if (
         not isinstance(bank_sizes, list)
-        or not bank_sizes
-        or bank_sizes != sorted(set(bank_sizes))
-        or any(type(m) is not int or m < 2 for m in bank_sizes)
+        or len(bank_sizes) != 1
+        or type(bank_sizes[0]) is not int
+        or bank_sizes[0] != 1000
     ):
-        raise ValueError("evaluation.kde_bank_sizes must be sorted unique integers >= 2")
+        raise ValueError("E2.2 evaluation.kde_bank_sizes must be [1000]")
 
     ratios = result["mask_ratios"]
     if (

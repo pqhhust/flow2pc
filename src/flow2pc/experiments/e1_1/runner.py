@@ -29,6 +29,56 @@ from flow2pc.utils.checkpoint import atomic_json, atomic_path
 from flow2pc.utils.tracking import LocalLogger
 
 
+def _attach_teacher_kde(evaluation: dict, kde: dict, teacher_name: str, bank_size: int) -> dict:
+    """Put one KDE estimate in the teacher NLL column and retain other bank rows."""
+    kde_name = next(
+        row["method"] for row in kde["summary"] if row["kde_bank_size"] == bank_size
+    )
+    per_seed = {
+        (row["time_index"], row["seed"]): row
+        for row in kde["per_seed"] if row["method"] == kde_name
+    }
+    by_time = {
+        row["time_index"]: row for row in kde["by_time"] if row["method"] == kde_name
+    }
+    kde_summary = next(row for row in kde["summary"] if row["method"] == kde_name)
+    kde_table = next(row for row in kde["table"] if row["Method"] == kde_name)
+
+    def extra(rows: list[dict], key: str) -> list[dict]:
+        return [row for row in rows if row[key] != kde_name]
+
+    return {
+        "per_seed": [
+            {**row, "nll": per_seed[row["time_index"], row["seed"]]["nll"],
+             "nll_estimator": "gaussian_kde_full_dim", "kde_bank_size": bank_size}
+            if row["method"] == teacher_name else row
+            for row in evaluation["per_seed"]
+        ] + extra(kde["per_seed"], "method"),
+        "by_time": [
+            {**row, "nll_mean": by_time[row["time_index"]]["nll_mean"],
+             "nll_std": by_time[row["time_index"]]["nll_std"],
+             "nll_formatted": by_time[row["time_index"]]["nll_formatted"],
+             "nll_estimator": "gaussian_kde_full_dim", "kde_bank_size": bank_size}
+            if row["method"] == teacher_name else row
+            for row in evaluation["by_time"]
+        ] + extra(kde["by_time"], "method"),
+        "summary": merge_after_teacher(
+            [{**row, "nll_mean": kde_summary["nll_mean"],
+              "nll_std": kde_summary["nll_std"],
+              "nll_formatted": kde_summary["nll_formatted"],
+              "nll_estimator": "gaussian_kde_full_dim", "kde_bank_size": bank_size,
+              "uncertainty_note": kde_summary["uncertainty_note"]}
+             if row["method"] == teacher_name else row for row in evaluation["summary"]],
+            extra(kde["summary"], "method"), teacher_name, "method"
+        ),
+        "table": merge_after_teacher(
+            [{**row, "NLL ↓": kde_table["NLL ↓"]}
+             if row["Method"] == teacher_name else row for row in evaluation["table"]],
+            extra(kde["table"], "Method"), teacher_name, "Method"
+        ),
+    }
+
+
 def _resolve_selection(config: dict) -> dict:
     method = config["teacher"]["name"]
     if method in ("alicfm", "otpfm"):
@@ -177,7 +227,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             metadata={"experiment": "e1_1", "dataset": config["dataset"]},
         )
 
-        bank_sizes = settings.get("teacher_kde_bank_sizes") or []
+        bank_sizes = settings.get("teacher_kde_bank_sizes") or [1000]
         teacher_density = None
         if bank_sizes:
             print(
@@ -200,16 +250,9 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 source_pool_size=len(teacher_adapter.source_pool),
                 bandwidth_count=settings["teacher_kde_bandwidth_count"],
             )
-            evaluation = {
-                "per_seed": [*evaluation["per_seed"], *kde["per_seed"]],
-                "by_time": [*evaluation["by_time"], *kde["by_time"]],
-                "summary": merge_after_teacher(
-                    evaluation["summary"], kde["summary"], teacher_adapter.name, "method"
-                ),
-                "table": merge_after_teacher(
-                    evaluation["table"], kde["table"], teacher_adapter.name, "Method"
-                ),
-            }
+            evaluation = _attach_teacher_kde(
+                evaluation, kde, teacher_adapter.name, bank_sizes[0]
+            )
             teacher_density = {
                 "estimator": "gaussian_kde_full_dim",
                 "bandwidth": (
@@ -218,11 +261,12 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 ),
                 "coordinate_space": "raw",
                 "bank_sizes": list(bank_sizes),
+                "teacher_row_bank_size": int(bank_sizes[0]),
                 "bank_source": "teacher ODE samples from t_0 source pool (E2.1 TeacherSampleAdapter semantics)",
                 "t0_source_pool_size": int(len(teacher_adapter.source_pool)),
                 "nll_units": "total nats over all D coordinates (same as Flow2PC NLL)",
                 "note": (
-                    "KDE NLL is an estimator of the teacher marginal density (bandwidth/bank-size "
+                    "Teacher-row KDE NLL is an estimator of the teacher marginal density (bandwidth/bank-size "
                     "dependent), not an exact teacher likelihood. Banks larger than the t_0 source "
                     "pool reuse initial states with replacement."
                 ),
@@ -281,18 +325,22 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 ),
                 "nll_seed_invariant": nll_seed_invariant,
                 "nll_std": (
-                    "omitted: every seed scores the identical X_real rows with a deterministic "
-                    "exact log-density"
+                    "student std omitted: every seed scores the identical X_real rows with a "
+                    "deterministic exact log-density"
                     if nll_seed_invariant
-                    else "std across seeds of per-seed NLL on resampled X_real rows"
+                    else "student std across seeds of per-seed NLL on resampled X_real rows"
                 ),
                 "teacher_vs_student": (
                     "Teacher = ODE rollout from real t_0 states; Student = direct PC sampling/"
                     "density at t. Both are compared to real X_real(t), not to each other."
                 ),
+                "teacher_nll": (
+                    f"full-dimensional Gaussian KDE on {bank_sizes[0]} teacher ODE samples; "
+                    "estimated density, not exact likelihood"
+                ),
                 "teacher_seed_std": (
-                    "reflects only t_0 initial-state subsampling (see dataset_audit.csv "
-                    "teacher_source_pool_size / teacher_initial_sampling)"
+                    "W1/W2 reflect t_0 initial-state subsampling; KDE NLL also reflects "
+                    "the sampled density bank (see dataset_audit.csv)"
                 ),
             },
             "summary": evaluation["summary"],

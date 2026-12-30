@@ -20,9 +20,9 @@ DEFAULTS = {
     "ode_substeps": 100,
     "ot_max_iter": 10_000_000,
     "std_ddof": 1,
-    # Optional teacher density reference: full-dimensional Gaussian KDE on M teacher
-    # samples per (t, seed), scored on the same X_real(t) rows as the Flow2PC NLL.
-    # Empty (default) keeps the original E1.1 table without KDE rows.
+    # Teacher NLL always uses full-dimensional Gaussian KDE on teacher samples.
+    # Empty (default) uses a 1k bank; the first configured size fills the teacher
+    # row, and any additional sizes appear as separate KDE reference rows.
     "teacher_kde_bank_sizes": [],
     # Scott's factor count for those KDE rows: "unique" = distinct teacher bank rows
     # (robust when M exceeds the t_0 source pool), "nominal" = M.

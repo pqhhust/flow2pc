@@ -71,7 +71,7 @@ def main(argv=None):
                     from flow2pc.experiments.e1_1.runner import _resolve_selection
 
                     resolved_sel = _resolve_selection(config)
-                elif config["experiment"] == "e2_1":
+                elif config["experiment"] in ("e2_1", "e2_2", "e2_3"):
                     from flow2pc.experiments.e2_1.runner import _resolve_selection
 
                     resolved_sel = _resolve_selection(config)
