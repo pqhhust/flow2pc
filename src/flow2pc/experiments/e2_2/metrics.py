@@ -10,8 +10,12 @@ The 1k KDE is the speedup reference.
 Task 1 = conditional mean (Cond. RMSE / MAE, Infer. latency); Task 2 = 100 conditional
 samples per point (Sampling time). Errors are aggregated hierarchically: mean over masks in
 one |O| group -> equal-weight mean over distinct |O| groups -> (mean over evaluated times) ->
-mean ± std over seeds. Peak VRAM = static resident bytes (KDE bank S / PC parameters,
-buffers and prepared tensors) + dynamic peak increase while the query batches run.
+mean ± std over seeds. Query peak VRAM = static resident bytes (KDE bank S / PC parameters,
+buffers and prepared tensors) + dynamic peak increase while the query batches run; Cold VRAM =
+max(ODE Bank peak VRAM, Query peak VRAM), where ODE Bank peak VRAM is PyTorch
+max_memory_allocated during Phase-1 teacher ODE sample-bank generation (0 for Flow2PC).
+Cold Infer. latency amortizes the per-t setup / ODE bank time over all conditional-mean
+queries at t.
 """
 
 from __future__ import annotations
@@ -51,10 +55,13 @@ TABLE4_COLUMNS = (
     "Cond_MAE",
     "Infer_Latency_ms",
     "Infer_Speedup",
+    "Cold_Infer_Latency_ms",
+    "Cold_Infer_Speedup",
     "Sampling_Time_100_ms",
     "Sampling_Speedup",
     "Setup_Time_s",
     "Peak_VRAM_GB",
+    "Cold_VRAM_GB",
 )
 GIB = float(1024**3)
 
@@ -365,20 +372,34 @@ def benchmark_conditional_queries(
         method_order += [(backbone, kde_names[m], f"kde_{m}", m) for m in bank_sizes]
         method_order.append((backbone, student_name, "flow2pc", 0))
 
-        # Phase 1: separately timed Teacher ODE banks (bank_setup_time_s), stored on CPU.
+        # Phase 1: separately timed & peak-VRAM measured Teacher ODE banks, stored on CPU.
         bundle.teacher.sample(2, t_models[0], 2**32 - 1)  # untimed CUDA / kernel warm-up
+        teacher_cache = getattr(bundle.teacher, "_cache", None)
+        if isinstance(teacher_cache, dict):
+            teacher_cache.clear()
+        if is_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
+            _sync(target)
         banks: dict[tuple[int, int, int], torch.Tensor] = {}
         bank_time: dict[tuple[int, int, int], float] = {}
+        bank_vram_gb: dict[tuple[int, int, int], float] = {}
         bank_unique: dict[tuple[int, int, int], int] = {}
         for pos, t in enumerate(t_models):
             for seed in seed_list:
                 for m_size in bank_sizes:
                     _sync(target)
+                    if is_cuda:
+                        torch.cuda.reset_peak_memory_stats(target)
                     tic = time.perf_counter()
                     bank = bundle.teacher.sample(m_size, t, seed)
                     _sync(target)
                     bank_time[(pos, seed, m_size)] = time.perf_counter() - tic
+                    bank_vram_gb[(pos, seed, m_size)] = (
+                        float(torch.cuda.max_memory_allocated(target)) / GIB if is_cuda else 0.0
+                    )
                     clean = _as_clean_2d_cpu(bank, dtype, f"{backbone}.sample(M={m_size}, t={t}, seed={seed})")
+                    del bank
                     if clean.shape != (m_size, dim):
                         raise ValueError(f"Teacher bank shape {tuple(clean.shape)} != {(m_size, dim)}")
                     banks[(pos, seed, m_size)] = clean
@@ -432,6 +453,7 @@ def benchmark_conditional_queries(
                         "bandwidth_selection_time_s": bw_time,
                         "setup_time_s": bank_setup + bw_time,
                         "static_bytes": int(bank_gpu.numel() * bank_gpu.element_size()),
+                        "ode_bank_peak_vram_gb": float(bank_vram_gb[(pos, seed, m_size)]),
                         "n_unique_bank": n_unique,
                     }
                     for rec in records:
@@ -489,6 +511,7 @@ def benchmark_conditional_queries(
                         "bandwidth_selection_time_s": 0.0,
                         "setup_time_s": setup_s,
                         "static_bytes": int(student.static_bytes()),
+                        "ode_bank_peak_vram_gb": 0.0,
                         "n_unique_bank": None,
                     }
                     for rec in records:
@@ -612,6 +635,13 @@ def _aggregate(
                 peaks.append(st["static_bytes"] + max(infer_dyn, samp_dyn))
             setup_s = float(np.mean([s["setup_time_s"] for s in setups]))
             loop_s = float(np.mean(per_time_loop))
+            total_points = int(sum(r["n_points"] for r in rows))
+            total_setup_s = float(sum(s["setup_time_s"] for s in setups))
+            total_infer_s = float(sum(r["infer_elapsed_s"] for r in rows))
+            cold_infer_ms = 1000.0 * (total_setup_s + total_infer_s) / float(total_points)
+            query_peak_vram_gb = max(peaks) / GIB
+            ode_bank_peak_vram_gb = float(max(s["ode_bank_peak_vram_gb"] for s in setups))
+            cold_vram_gb = float(max(ode_bank_peak_vram_gb, query_peak_vram_gb))
             uniq = [s["n_unique_bank"] for s in setups if s["n_unique_bank"] is not None]
             per_seed.append(
                 {
@@ -624,10 +654,11 @@ def _aggregate(
                     "state_dim": dim,
                     "n_times": n_times,
                     "n_obs_groups": len({r["group"].obs_dim for r in rows}),
-                    "n_points_queried": int(sum(r["n_points"] for r in rows)),
+                    "n_points_queried": total_points,
                     "cond_rmse": float(np.mean(per_time_rmse)),
                     "cond_mae": float(np.mean(per_time_mae)),
                     "infer_latency_ms": _ms_per_point(rows, "infer_elapsed_s"),
+                    "cold_infer_latency_ms": cold_infer_ms,
                     "sampling_time_ms": _ms_per_point(rows, "sampling_elapsed_s"),
                     "bank_setup_time_s": float(np.mean([s["bank_setup_time_s"] for s in setups])),
                     "bandwidth_selection_time_s": float(np.mean([s["bandwidth_selection_time_s"] for s in setups])),
@@ -637,7 +668,9 @@ def _aggregate(
                     "static_bytes": int(max(s["static_bytes"] for s in setups)),
                     "infer_peak_vram_gb": max(infer_peaks) / GIB,
                     "sampling_peak_vram_gb": max(samp_peaks) / GIB,
-                    "peak_vram_gb": max(peaks) / GIB,
+                    "peak_vram_gb": query_peak_vram_gb,
+                    "ode_bank_peak_vram_gb": ode_bank_peak_vram_gb,
+                    "cold_vram_gb": cold_vram_gb,
                     "n_unique_bank": float(np.mean(uniq)) if uniq else None,
                     "effective_m": m_eff_of(rows),
                     **settings,
@@ -647,6 +680,11 @@ def _aggregate(
     for row in per_seed:
         ref = ref_lookup[(row["backbone"], row["seed"])]
         row["infer_speedup"] = ref["infer_latency_ms"] / row["infer_latency_ms"] if row["infer_latency_ms"] > 0 else None
+        row["cold_infer_speedup"] = (
+            ref["cold_infer_latency_ms"] / row["cold_infer_latency_ms"]
+            if row["cold_infer_latency_ms"] > 0
+            else None
+        )
         row["sampling_speedup"] = (
             ref["sampling_time_ms"] / row["sampling_time_ms"] if row["sampling_time_ms"] > 0 else None
         )
@@ -656,7 +694,9 @@ def _aggregate(
     obs_dims = sorted({r["group"].obs_dim for r in group_rows})
     for obs_dim in obs_dims:
         for backbone, method, kind, bank_size in method_order:
-            vals: dict[str, list] = {k: [] for k in ("rmse", "mae", "lat", "spd", "samp", "sspd", "vram")}
+            vals: dict[str, list] = {
+                k: [] for k in ("rmse", "mae", "lat", "spd", "samp", "sspd", "vram", "ode_vram", "cold_vram")
+            }
             uniq, meff, n_masks, groups_seen = [], [], [], []
             for seed in seed_list:
                 rows = rows_for(method, seed=seed, obs_dim=obs_dim)
@@ -673,7 +713,7 @@ def _aggregate(
                 vals["samp"].append(samp)
                 vals["spd"].append(_ms_per_point(ref_rows, "infer_elapsed_s") / lat if lat > 0 else None)
                 vals["sspd"].append(_ms_per_point(ref_rows, "sampling_elapsed_s") / samp if samp > 0 else None)
-                vals["vram"].append(
+                r_vram = (
                     max(
                         setup_rows[(method, r["pos"], seed)]["static_bytes"]
                         + max(r["infer_dynamic_bytes"], r["sampling_dynamic_bytes"])
@@ -681,6 +721,12 @@ def _aggregate(
                     )
                     / GIB
                 )
+                r_ode_vram = float(
+                    max(setup_rows[(method, r["pos"], seed)]["ode_bank_peak_vram_gb"] for r in rows)
+                )
+                vals["vram"].append(r_vram)
+                vals["ode_vram"].append(r_ode_vram)
+                vals["cold_vram"].append(float(max(r_ode_vram, r_vram)))
                 u = [setup_rows[(method, r["pos"], seed)]["n_unique_bank"] for r in rows]
                 uniq += [v for v in u if v is not None]
                 m = m_eff_of(rows)
@@ -717,6 +763,10 @@ def _aggregate(
                     "sampling_speedup_std": stats["sspd"][1],
                     "peak_vram_gb_mean": stats["vram"][0],
                     "peak_vram_gb_std": stats["vram"][1],
+                    "ode_bank_peak_vram_gb_mean": stats["ode_vram"][0],
+                    "ode_bank_peak_vram_gb_std": stats["ode_vram"][1],
+                    "cold_vram_gb_mean": stats["cold_vram"][0],
+                    "cold_vram_gb_std": stats["cold_vram"][1],
                     "n_unique_bank": float(np.mean(uniq)) if uniq else None,
                     "effective_m": float(np.mean(meff)) if meff else None,
                     "bandwidth_m_mode": settings["bandwidth_m_mode"] if kind != "flow2pc" else None,
@@ -731,6 +781,8 @@ def _aggregate(
         "cond_mae",
         "infer_latency_ms",
         "infer_speedup",
+        "cold_infer_latency_ms",
+        "cold_infer_speedup",
         "sampling_time_ms",
         "sampling_speedup",
         "bank_setup_time_s",
@@ -741,6 +793,8 @@ def _aggregate(
         "infer_peak_vram_gb",
         "sampling_peak_vram_gb",
         "peak_vram_gb",
+        "ode_bank_peak_vram_gb",
+        "cold_vram_gb",
     )
     for backbone, method, kind, bank_size in method_order:
         group = [r for r in per_seed if r["method"] == method]
@@ -763,10 +817,13 @@ def _aggregate(
                 "Cond_MAE": format_mean_std(*stats["cond_mae"], precision=4),
                 "Infer_Latency_ms": format_mean_std(*stats["infer_latency_ms"], precision=5),
                 "Infer_Speedup": format_mean_std(*stats["infer_speedup"], precision=2, suffix="×"),
+                "Cold_Infer_Latency_ms": format_mean_std(*stats["cold_infer_latency_ms"], precision=5),
+                "Cold_Infer_Speedup": format_mean_std(*stats["cold_infer_speedup"], precision=2, suffix="×"),
                 "Sampling_Time_100_ms": format_mean_std(*stats["sampling_time_ms"], precision=5),
                 "Sampling_Speedup": format_mean_std(*stats["sampling_speedup"], precision=2, suffix="×"),
                 "Setup_Time_s": format_mean_std(*stats["setup_time_s"], precision=4),
                 "Peak_VRAM_GB": format_mean_std(*stats["peak_vram_gb"], precision=4),
+                "Cold_VRAM_GB": format_mean_std(*stats["cold_vram_gb"], precision=4),
             }
         )
     return {"raw": raw, "per_seed": per_seed, "by_ratio": by_ratio, "summary_detailed": detailed, "table": table}

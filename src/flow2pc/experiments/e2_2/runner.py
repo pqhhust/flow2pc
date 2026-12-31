@@ -266,6 +266,16 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             "n_conditional_samples": settings["n_conditional_samples"],
             "bandwidth_m_mode": settings["bandwidth_m_mode"],
             "cv_max_points": settings["cv_max_points"],
+            "latency_note": (
+                "Infer_Latency_ms = warm conditional-mean latency (ms/q). Cold_Infer_Latency_ms "
+                "amortizes per-t Setup_Time_s (ODE bank generation for Cond. KDE; GPU move + "
+                "prepare(t) for Flow2PC) over all conditional-mean queries at t."
+            ),
+            "vram_note": (
+                "Peak_VRAM_GB = query-time static + dynamic peak VRAM. ode_bank_peak_vram_gb = "
+                "PyTorch max_memory_allocated during Phase-1 teacher ODE sample-bank generation "
+                "(0 for Flow2PC). Cold_VRAM_GB = max(ode_bank_peak_vram_gb, Peak_VRAM_GB)."
+            ),
             "query_batch_size": settings["query_batch_size"],
             "warmup_iters": settings["warmup_iters"],
             "seeds": settings["seeds"],
