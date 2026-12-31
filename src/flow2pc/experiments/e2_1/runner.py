@@ -243,6 +243,11 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 "to the first answered batch: ODE bank per t + one query batch for KDE, one query "
                 "batch for Flow2PC."
             ),
+            "vram_note": (
+                "Peak VRAM (GB) = warm query-loop peak allocated VRAM. ODE bank peak VRAM (GB) = "
+                "PyTorch max_memory_allocated during Phase-1 teacher ODE sample-bank generation "
+                "(0 for Flow2PC). Cold VRAM (GB) = max(ODE bank peak VRAM, Query peak VRAM)."
+            ),
             "query_batch_size": settings["query_batch_size"],
             "warmup_iters": settings["warmup_iters"],
             "seeds": settings["seeds"],

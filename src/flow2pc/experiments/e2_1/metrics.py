@@ -35,6 +35,7 @@ TABLE_COLUMNS = (
     "Time-to-first-batch (ms) ↓",
     "Time-to-first-batch speedup ↑",
     "Peak VRAM (GB) ↓",
+    "Cold VRAM (GB) ↓",
 )
 MASK_MODES = ("random", "exhaustive", "auto")
 KDE_BANDWIDTH_COUNTS = ("nominal", "unique")
@@ -486,6 +487,10 @@ def benchmark_marginal_queries(
       - time-to-first-batch (`time_to_first_batch_ms`): a query arrives at a t with no cached
         bank; KDE must generate the ODE bank for that t and then answer one query batch of
         `query_batch_size` points, Flow2PC answers the batch directly.
+    VRAM is reported as both warm query peak (`peak_vram_gb`) and cold peak
+    (`cold_vram_gb = max(ode_bank_peak_vram_gb, peak_vram_gb)`), where `ode_bank_peak_vram_gb`
+    is the PyTorch `max_memory_allocated` peak during Phase-1 teacher ODE sample-bank generation
+    (0 for Flow2PC, which needs no teacher ODE bank).
     `kde_bandwidth_count="unique"` sets Scott's factor from the number of distinct bank rows
     instead of the nominal M (banks larger than the teacher source pool repeat states).
     """
@@ -560,8 +565,10 @@ def benchmark_marginal_queries(
 
     raw_rows: list[dict] = []
     method_order: list[tuple[str, str]] = []
-    # Timed teacher sample-bank generation (ms) and distinct-row counts per (backbone, t, seed, M).
+    # Timed teacher sample-bank generation (ms), peak VRAM (GB), and distinct-row counts
+    # per (backbone, t, seed, M).
     bank_ms: dict[tuple[str, int, int, int], float] = {}
+    bank_vram_gb: dict[tuple[str, int, int, int], float] = {}
     bank_unique: dict[tuple[str, int, int, int], int] = {}
 
     # Park all students on CPU upfront so they do not occupy GPU VRAM during KDE runs.
@@ -579,10 +586,17 @@ def benchmark_marginal_queries(
             method_order.append((backbone, kde_names[m]))
         method_order.append((backbone, student_name))
 
-        # Phase 1 (separately timed): pre-generate Teacher sample banks, store on CPU.
-        # One untimed warm-up draw with an unused (n, seed) key absorbs CUDA/kernel start-up
-        # without populating the adapter cache for the timed (M, t, seed) keys.
+        # Phase 1 (separately timed & peak-VRAM measured): pre-generate Teacher sample banks,
+        # store on CPU. One untimed warm-up draw with an unused (n, seed) key absorbs CUDA/kernel
+        # start-up without populating the adapter cache for the timed (M, t, seed) keys.
         _ = bundle.teacher.sample(2, float(times[0]), 2**32 - 1)
+        teacher_cache = getattr(bundle.teacher, "_cache", None)
+        if isinstance(teacher_cache, dict):
+            teacher_cache.clear()
+        if is_cuda:
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize(target_device)
         banks_cpu: dict[tuple[int, int, int], torch.Tensor] = {}
         for pos, t in enumerate(times):
             t_float = float(t)
@@ -590,16 +604,24 @@ def benchmark_marginal_queries(
                 for m_size in bank_sizes:
                     if is_cuda:
                         torch.cuda.synchronize(target_device)
+                        torch.cuda.reset_peak_memory_stats(target_device)
                     t_bank = time.perf_counter()
                     bank = bundle.teacher.sample(m_size, t_float, seed_int)
                     if is_cuda:
                         torch.cuda.synchronize(target_device)
+                        ode_peak_gb = float(torch.cuda.max_memory_allocated(target_device)) / float(
+                            1024**3
+                        )
+                    else:
+                        ode_peak_gb = 0.0
                     bank_ms[(backbone, pos, seed_int, m_size)] = (time.perf_counter() - t_bank) * 1000.0
+                    bank_vram_gb[(backbone, pos, seed_int, m_size)] = ode_peak_gb
                     bank_clean = _as_clean_2d_cpu(
                         bank,
                         dtype,
                         f"{backbone}.sample(M={m_size}, t={t_float}, seed={seed_int})",
                     )
+                    del bank
                     if bank_clean.shape != (m_size, dim):
                         raise ValueError(
                             f"Teacher {backbone} returned bank shape {tuple(bank_clean.shape)}, "
@@ -766,6 +788,13 @@ def benchmark_marginal_queries(
                 if m_size > 0
                 else None
             )
+            query_vram_gb = float(max(r["peak_vram_gb"] for r in group))
+            ode_bank_vram_gb = (
+                float(max(bank_vram_gb[(backbone, pos, seed_int, m_size)] for pos in range(len(times))))
+                if m_size > 0
+                else 0.0
+            )
+            cold_vram_gb = float(max(ode_bank_vram_gb, query_vram_gb))
             if method_name == format_kde_method_name(backbone, ref_bank_size):
                 ref_latency_lookup[(backbone, seed_int)] = lat_q
                 ref_cold_lookup[(backbone, seed_int)] = cold_lat_q
@@ -791,7 +820,9 @@ def benchmark_marginal_queries(
                     "bank_generation_ms_per_time": gen_ms_per_t,
                     "time_to_first_batch_ms": ttfb_ms,
                     "bank_unique_rows": unique_rows,
-                    "peak_vram_gb": float(max(r["peak_vram_gb"] for r in group)),
+                    "peak_vram_gb": query_vram_gb,
+                    "ode_bank_peak_vram_gb": ode_bank_vram_gb,
+                    "cold_vram_gb": cold_vram_gb,
                 }
             )
 
@@ -823,6 +854,7 @@ def benchmark_marginal_queries(
     for r in ratios:
         for backbone, method_name in method_order:
             per_seed_r_nll, per_seed_r_lat, per_seed_r_spd, per_seed_r_vram = [], [], [], []
+            per_seed_r_ode_vram, per_seed_r_cold_vram = [], []
             obs_dim_val = 0
             for seed_int in seed_list:
                 sub = [
@@ -852,11 +884,22 @@ def benchmark_marginal_queries(
                 )
                 if lat_s > 0.0:
                     per_seed_r_spd.append(ref_lat_s / lat_s)
-                per_seed_r_vram.append(float(max(x["peak_vram_gb"] for x in sub)))
+                r_vram = float(max(x["peak_vram_gb"] for x in sub))
+                m_size_r = int(sub[0]["bank_size"])
+                ode_r_vram = (
+                    float(max(bank_vram_gb[(backbone, pos, seed_int, m_size_r)] for pos in range(len(times))))
+                    if m_size_r > 0
+                    else 0.0
+                )
+                per_seed_r_vram.append(r_vram)
+                per_seed_r_ode_vram.append(ode_r_vram)
+                per_seed_r_cold_vram.append(float(max(ode_r_vram, r_vram)))
             nll_m, nll_s = _mean_std(per_seed_r_nll, ddof=std_ddof)
             lat_m, lat_s = _mean_std(per_seed_r_lat, ddof=std_ddof)
             spd_m, spd_s = _mean_std(per_seed_r_spd, ddof=std_ddof)
             vram_m, vram_s = _mean_std(per_seed_r_vram, ddof=std_ddof)
+            ode_vram_m, ode_vram_s = _mean_std(per_seed_r_ode_vram, ddof=std_ddof)
+            cold_vram_m, cold_vram_s = _mean_std(per_seed_r_cold_vram, ddof=std_ddof)
             by_ratio_rows.append(
                 {
                     **extra,
@@ -878,6 +921,11 @@ def benchmark_marginal_queries(
                     "peak_vram_gb_mean": vram_m,
                     "peak_vram_gb_std": vram_s,
                     "peak_vram_gb_formatted": format_mean_std(vram_m, vram_s, precision=4),
+                    "ode_bank_peak_vram_gb_mean": ode_vram_m,
+                    "ode_bank_peak_vram_gb_std": ode_vram_s,
+                    "cold_vram_gb_mean": cold_vram_m,
+                    "cold_vram_gb_std": cold_vram_s,
+                    "cold_vram_gb_formatted": format_mean_std(cold_vram_m, cold_vram_s, precision=4),
                 }
             )
 
@@ -890,6 +938,8 @@ def benchmark_marginal_queries(
         for backbone, method_name in method_order:
             per_seed_t_nll, per_seed_t_lat, per_seed_t_spd, per_seed_t_vram = [], [], [], []
             per_seed_t_bank: list[float] = []
+            per_seed_t_ode_vram: list[float] = []
+            per_seed_t_cold_vram: list[float] = []
             for seed_int in seed_list:
                 sub = [
                     x
@@ -917,8 +967,12 @@ def benchmark_marginal_queries(
                 )
                 if lat_s > 0.0:
                     per_seed_t_spd.append(ref_lat_s / lat_s)
-                per_seed_t_vram.append(float(max(x["peak_vram_gb"] for x in sub)))
+                t_vram = float(max(x["peak_vram_gb"] for x in sub))
                 m_size_t = int(sub[0]["bank_size"])
+                ode_t_vram = bank_vram_gb[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
+                per_seed_t_vram.append(t_vram)
+                per_seed_t_ode_vram.append(ode_t_vram)
+                per_seed_t_cold_vram.append(float(max(ode_t_vram, t_vram)))
                 per_seed_t_bank.append(
                     bank_ms[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
                 )
@@ -927,6 +981,8 @@ def benchmark_marginal_queries(
             lat_m, lat_s = _mean_std(per_seed_t_lat, ddof=std_ddof)
             spd_m, spd_s = _mean_std(per_seed_t_spd, ddof=std_ddof)
             vram_m, vram_s = _mean_std(per_seed_t_vram, ddof=std_ddof)
+            ode_vram_m, ode_vram_s = _mean_std(per_seed_t_ode_vram, ddof=std_ddof)
+            cold_vram_m, cold_vram_s = _mean_std(per_seed_t_cold_vram, ddof=std_ddof)
             by_time_rows.append(
                 {
                     **extra,
@@ -952,6 +1008,16 @@ def benchmark_marginal_queries(
                     "peak_vram_gb_mean": vram_m,
                     "peak_vram_gb_std": vram_s,
                     "peak_vram_gb_formatted": format_mean_std(vram_m, vram_s, precision=4),
+                    "ode_bank_peak_vram_gb_mean": ode_vram_m,
+                    "ode_bank_peak_vram_gb_std": ode_vram_s,
+                    "ode_bank_peak_vram_gb_formatted": format_mean_std(
+                        ode_vram_m, ode_vram_s, precision=4
+                    ),
+                    "cold_vram_gb_mean": cold_vram_m,
+                    "cold_vram_gb_std": cold_vram_s,
+                    "cold_vram_gb_formatted": format_mean_std(
+                        cold_vram_m, cold_vram_s, precision=4
+                    ),
                 }
             )
 
@@ -969,6 +1035,10 @@ def benchmark_marginal_queries(
         lat_b_m, lat_b_s = _mean_std([r["latency_ms_per_batch"] for r in group], ddof=std_ddof)
         spd_m, spd_s = _mean_std([r["speedup"] for r in group], ddof=std_ddof)
         vram_m, vram_s = _mean_std([r["peak_vram_gb"] for r in group], ddof=std_ddof)
+        ode_vram_m, ode_vram_s = _mean_std(
+            [r["ode_bank_peak_vram_gb"] for r in group], ddof=std_ddof
+        )
+        cold_vram_m, cold_vram_s = _mean_std([r["cold_vram_gb"] for r in group], ddof=std_ddof)
         cold_m, cold_s = _mean_std([r["cold_latency_ms_per_query"] for r in group], ddof=std_ddof)
         cspd_m, cspd_s = _mean_std([r["cold_speedup"] for r in group], ddof=std_ddof)
         gen_m, gen_s = _mean_std([r["bank_generation_ms"] for r in group], ddof=std_ddof)
@@ -999,6 +1069,8 @@ def benchmark_marginal_queries(
         lat_b_fmt = format_mean_std(lat_b_m, lat_b_s, precision=4)
         spd_fmt = format_mean_std(spd_m, spd_s, precision=2, suffix="×")
         vram_fmt = format_mean_std(vram_m, vram_s, precision=4)
+        ode_vram_fmt = format_mean_std(ode_vram_m, ode_vram_s, precision=4)
+        cold_vram_fmt = format_mean_std(cold_vram_m, cold_vram_s, precision=4)
         cold_fmt = format_mean_std(cold_m, cold_s, precision=4)
         cspd_fmt = format_mean_std(cspd_m, cspd_s, precision=2, suffix="×")
         gen_t_fmt = format_mean_std(gen_t_m, gen_t_s, precision=2)
@@ -1052,6 +1124,12 @@ def benchmark_marginal_queries(
                 "peak_vram_gb_mean": vram_m,
                 "peak_vram_gb_std": vram_s,
                 "peak_vram_gb_formatted": vram_fmt,
+                "ode_bank_peak_vram_gb_mean": ode_vram_m,
+                "ode_bank_peak_vram_gb_std": ode_vram_s,
+                "ode_bank_peak_vram_gb_formatted": ode_vram_fmt,
+                "cold_vram_gb_mean": cold_vram_m,
+                "cold_vram_gb_std": cold_vram_s,
+                "cold_vram_gb_formatted": cold_vram_fmt,
             }
         )
         table_rows.append(
@@ -1066,6 +1144,7 @@ def benchmark_marginal_queries(
                 "Time-to-first-batch (ms) ↓": ttfb_fmt,
                 "Time-to-first-batch speedup ↑": ttfb_spd_fmt,
                 "Peak VRAM (GB) ↓": vram_fmt,
+                "Cold VRAM (GB) ↓": cold_vram_fmt,
             }
         )
 
