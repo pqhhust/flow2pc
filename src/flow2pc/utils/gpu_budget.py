@@ -16,8 +16,8 @@ def worker_allocation_bytes(budget_gb, slots):
     process-VRAM guard still monitors actual usage, including CUDA contexts.
     These reserves are planning margins, not measured per-process guarantees.
     """
-    if not 4 < budget_gb <= 16 or type(slots) is not int or not 1 <= slots <= 8:
-        raise ValueError(f"GPU {PHYSICAL_GPU} budget must be >4 and <=16 GB with one to eight workers")
+    if not 4 < budget_gb <= 20 or type(slots) is not int or not 1 <= slots <= 8:
+        raise ValueError(f"GPU {PHYSICAL_GPU} budget must be >4 and <=20 GB with one to eight workers")
     overhead = (max(4 * 10**9, slots * 1.5 * 10**9) if slots <= 4 else
                 max(6 * 10**9, slots * 10**9))
     limit = int((budget_gb * 10**9 - overhead) // slots)
