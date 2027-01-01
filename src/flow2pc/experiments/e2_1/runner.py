@@ -22,6 +22,7 @@ from flow2pc.experiments.e2_1.metrics import (
     BackboneBundle,
     benchmark_marginal_queries,
     format_summary_table,
+    resolve_bank_rollout_mode,
     resolve_mask_mode,
 )
 from flow2pc.experiments.io import write_csv
@@ -124,6 +125,19 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         effective_mask_mode = resolve_mask_mode(int(dataset.dim), settings["mask_mode"])
 
         real_data = RealHeldoutData(dataset, indices, settings["reference_split"])
+        method = config["teacher"]["name"]
+        backbone = backbone_display_name(method)
+        teacher_adapter = TeacherSampleAdapter(
+            method,
+            teacher,
+            dataset,
+            settings,
+            device=exec_device,
+            eval_times=eval_model_times,
+        )
+        effective_rollout_mode = resolve_bank_rollout_mode(
+            settings["bank_rollout_mode"], len(eval_model_times), teacher_adapter
+        )
         audit = [
             {
                 "experiment": "e2_1",
@@ -148,6 +162,8 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 "mask_mode_requested": settings["mask_mode"],
                 "mask_mode": effective_mask_mode,
                 "kde_bandwidth_count": settings["kde_bandwidth_count"],
+                "bank_rollout_mode_requested": settings["bank_rollout_mode"],
+                "bank_rollout_mode": effective_rollout_mode,
                 "kde_bank_sizes": ",".join(str(m) for m in settings["kde_bank_sizes"]),
                 "device": exec_device,
                 "teacher_checkpoint": config["teacher"]["checkpoint"],
@@ -160,11 +176,6 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             atomic_json(output / "dataset_contract.json", dataset.contract())
 
         logger = LocalLogger(output, config, append=(output / "metrics.jsonl").is_file())
-        method = config["teacher"]["name"]
-        backbone = backbone_display_name(method)
-        teacher_adapter = TeacherSampleAdapter(
-            method, teacher, dataset, settings, device=exec_device
-        )
         student_adapter = Flow2PCMarginalStudent(method, student, dataset)
         # Drop local handle so benchmark_marginal_queries can move/release teacher after sampling.
         del teacher
@@ -174,7 +185,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             f"E2.1 {method}/{config['dataset']}: benchmarking {backbone} KDE {settings['kde_bank_sizes']} "
             f"vs Flow2PC at {len(indices)} times x {len(settings['mask_ratios'])} ratios "
             f"(K={settings['masks_per_ratio']}, batch={settings['query_batch_size']}, "
-            f"{len(settings['seeds'])} seeds, device={exec_device})",
+            f"rollout={effective_rollout_mode}, {len(settings['seeds'])} seeds, device={exec_device})",
             flush=True,
         )
         evaluation = benchmark_marginal_queries(
@@ -196,6 +207,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             metadata={"experiment": "e2_1", "dataset": config["dataset"], "device": exec_device},
             mask_mode=settings["mask_mode"],
             kde_bandwidth_count=settings["kde_bandwidth_count"],
+            bank_rollout_mode=settings["bank_rollout_mode"],
         )
 
         write_csv(output / "raw_records.csv", evaluation["raw"])
@@ -233,15 +245,19 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             "mask_mode_requested": settings["mask_mode"],
             "mask_mode": effective_mask_mode,
             "kde_bandwidth_count": settings["kde_bandwidth_count"],
+            "bank_rollout_mode_requested": settings["bank_rollout_mode"],
+            "bank_rollout_mode": effective_rollout_mode,
             "latency_note": (
                 "Latency = timed query loop on pre-generated teacher banks (warm). Cold latency adds "
-                "the timed teacher ODE sample-bank generation that KDE needs for each new t; "
-                "Flow2PC has no bank, so its cold and warm latency coincide. Cold latency amortizes "
-                "the bank over all (mask, point) queries at t. ODE bank per t (ms) = bank generation "
-                "time for one time point t (total over evaluated times / number of times), not "
-                "amortized. Time-to-first-batch (ms) = time from a query at a t with no cached bank "
-                "to the first answered batch: ODE bank per t + one query batch for KDE, one query "
-                "batch for Flow2PC."
+                "the timed teacher ODE sample-bank generation that KDE needs (Flow2PC has no bank, so "
+                "its cold and warm latency coincide). Cold latency amortizes the bank over all "
+                "(mask, point) queries at t. Under bank_rollout_mode='multi_time' (used by 'auto' "
+                "when |T_eval| > 1), one shared ODE rollout from t_0 covers all evaluated times per "
+                "(seed, M) and each t receives its equal share rollout_ms / |T_eval| in by_time.csv; "
+                "under 'single_time' (always used when |T_eval| == 1), each t integrates on demand "
+                "from t_0. ODE bank per t (ms) = bank generation time per time point t (not amortized "
+                "over queries). Time-to-first-batch (ms) = ODE bank per t + one query batch for KDE, "
+                "one query batch for Flow2PC."
             ),
             "vram_note": (
                 "Peak VRAM (GB) = warm query-loop peak allocated VRAM. ODE bank peak VRAM (GB) = "

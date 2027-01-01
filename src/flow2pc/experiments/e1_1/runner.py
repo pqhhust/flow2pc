@@ -169,7 +169,12 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         real_sampler = RealMarginalSampler(dataset, indices, settings["reference_split"])
         method = config["teacher"]["name"]
         teacher_adapter = ODETeacherAdapter(
-            method, teacher, dataset, settings, device=exec_device
+            method,
+            teacher,
+            dataset,
+            settings,
+            device=exec_device,
+            eval_times=eval_model_times,
         )
         student_adapter = Flow2PCStudentAdapter(
             method, student, dataset, batch_size=settings["batch_size"]

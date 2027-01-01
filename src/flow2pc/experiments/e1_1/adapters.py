@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -180,10 +181,108 @@ def _set_eval(model_or_wrapper) -> None:
         model_or_wrapper.model.eval()
 
 
+def _build_uniform_grid(
+    t0: float,
+    targets: Sequence[float],
+    t_ref_max: float,
+    ode_substeps: int,
+) -> tuple[torch.Tensor, list[int]]:
+    """Build a uniform-Δt grid on [t0, t_ref_max] truncated at max(targets) with exact target knots."""
+    t_start = float(t0)
+    sorted_targets = [float(t) for t in targets]
+    t_end = sorted_targets[-1]
+    span = max(float(t_ref_max) - t_start, t_end - t_start)
+    if span <= 1e-12:
+        return torch.tensor([t_start], dtype=torch.float32), [0 for _ in sorted_targets]
+    steps = int(ode_substeps)
+    tol = 1e-6 * max(1.0, abs(span))
+    base = [t_start + span * (i / steps) for i in range(steps + 1)]
+    interior = [
+        b
+        for b in base
+        if b > t_start + tol
+        and b < t_end - tol
+        and all(abs(b - tk) > tol for tk in sorted_targets)
+    ]
+    grid_f64 = sorted([t_start, *interior, *sorted_targets])
+    wanted = [min(range(len(grid_f64)), key=lambda i: abs(grid_f64[i] - tk)) for tk in sorted_targets]
+    return torch.tensor(grid_f64, dtype=torch.float32), wanted
+
+
+@torch.no_grad()
+def _rollout_fixed_grid(
+    velocity,
+    initial: torch.Tensor,
+    dense_grid: torch.Tensor,
+    wanted_indices: Sequence[int],
+    settings: dict,
+) -> list[torch.Tensor]:
+    """Batched fixed-step Euler/RK4 rollout recording states only at `wanted_indices`."""
+    solver = settings.get("solver", "rk4")
+    if solver not in ("euler_fixed", "rk4", "rk4_global"):
+        raise ValueError(f"Unsupported fixed-grid ODE solver: {solver!r}")
+    batch_size = int(settings.get("batch_size", 128))
+    max_nfe = int(settings.get("max_nfe", 20000))
+    wanted_list = [int(i) for i in wanted_indices]
+    wanted_positions: dict[int, list[int]] = {}
+    for slot, grid_idx in enumerate(wanted_list):
+        wanted_positions.setdefault(grid_idx, []).append(slot)
+    per_target_batches: list[list[torch.Tensor]] = [[] for _ in wanted_list]
+
+    for batch in initial.split(batch_size):
+        evaluations = 0
+
+        def checked_velocity(x, t):
+            nonlocal evaluations
+            evaluations += 1
+            if evaluations > max_nfe:
+                raise RuntimeError("ODE function-evaluation budget exceeded")
+            result = velocity(x, t)
+            if not torch.isfinite(result).all():
+                raise FloatingPointError("Nonfinite ODE velocity")
+            return result
+
+        values = batch.clone()
+        if 0 in wanted_positions:
+            cpu_vals = values.detach().cpu()
+            for slot in wanted_positions[0]:
+                per_target_batches[slot].append(cpu_vals)
+
+        for step in range(len(dense_grid) - 1):
+            t = dense_grid[step]
+            h = dense_grid[step + 1] - t
+            if solver == "euler_fixed":
+                values = values + h * checked_velocity(values, t)
+            else:
+                k1 = checked_velocity(values, t)
+                k2 = checked_velocity(values + h * k1 / 2, t + h / 2)
+                k3 = checked_velocity(values + h * k2 / 2, t + h / 2)
+                k4 = checked_velocity(values + h * k3, t + h)
+                values = values + h * (k1 + 2 * k2 + 2 * k3 + k4) / 6
+            if not torch.isfinite(values).all():
+                raise FloatingPointError("Nonfinite ODE trajectory; reduce the step size")
+            next_idx = step + 1
+            if next_idx in wanted_positions:
+                cpu_vals = values.detach().cpu()
+                for slot in wanted_positions[next_idx]:
+                    per_target_batches[slot].append(cpu_vals)
+
+    return [torch.cat(chunks, dim=0) for chunks in per_target_batches]
+
+
 class ODETeacherAdapter:
     """Frozen ODE Teacher adapter (`MFM`, `MMFM`, `OTP-FM`, `ALI-CFM`) with `log_prob=None`."""
 
-    def __init__(self, method: str, teacher, dataset, settings: dict, *, device: str):
+    def __init__(
+        self,
+        method: str,
+        teacher,
+        dataset,
+        settings: dict,
+        *,
+        device: str,
+        eval_times: Sequence[float] | None = None,
+    ):
         self.method = method.lower()
         self.name = display_name(self.method, is_student=False)
         self.teacher = teacher
@@ -192,6 +291,18 @@ class ODETeacherAdapter:
         self.settings = settings
         self.device = torch.device(device)
         self.model_times, _, _ = dataset_times(dataset)
+        if eval_times is not None:
+            self.eval_times = [float(t) for t in eval_times]
+        elif "time_indices" in settings and "include_initial_time" in settings:
+            indices = select_time_indices(dataset, settings)
+            self.eval_times = [float(self.model_times[i]) for i in indices]
+        else:
+            self.eval_times = [float(t) for t in self.model_times[1:]] or [float(self.model_times[0])]
+        self._is_single_time_eval = len(self.eval_times) <= 1
+        # Option B: for multi-time evaluation (|T_eval| > 1), fix Δt = (t_max - t_0) / ode_substeps
+        # to the dataset's full distillation axis [t_0, model_times[-1]] so teacher integration
+        # resolution is uniform across t and invariant to which subset of times is evaluated.
+        self._t_max = float(self.model_times[-1])
         if hasattr(dataset, "metadata"):
             from flow2pc.evaluation.runner import population
 
@@ -205,6 +316,7 @@ class ODETeacherAdapter:
         if len(self.source_pool) == 0:
             raise ValueError("Teacher initial source split at t_0 is empty")
         self._cache: dict[tuple[int, int, float], torch.Tensor] = {}
+        self._multi_cache: dict[tuple[int, int, tuple[float, ...]], list[torch.Tensor]] = {}
 
     def initial_sampling(self, n: int) -> str:
         """How `n` initial t_0 states are drawn from the source pool (audit only)."""
@@ -220,30 +332,27 @@ class ODETeacherAdapter:
             indices = rng.integers(len(pool), size=n)
         return pool[torch.as_tensor(indices, dtype=torch.long)]
 
-    @torch.no_grad()
-    def sample(self, n: int, t: float, seed: int) -> torch.Tensor:
-        key = (int(seed), int(n), float(t))
-        if key in self._cache:
-            return self._cache[key]
+    def _integrate_targets(
+        self,
+        initial: torch.Tensor,
+        pos_targets: list[float],
+        *,
+        preserve_single_interval: bool,
+    ) -> list[torch.Tensor]:
         t0 = float(self.model_times[0])
-        t_target = float(t)
-        initial = self._initial_batch(int(n), t_target, int(seed))
-        if abs(t_target - t0) <= 1e-12:
-            result = to_raw_tensor(initial, self.dataset)
-            self._cache[key] = result
-            return result
-        grid = torch.tensor([t0, t_target], dtype=torch.float32)
-        if self._is_ali_family:
-            ode_settings = {
-                "batch_size": self.settings["batch_size"],
-                "solver": self.settings["solver"] if self.settings["solver"] in ("dopri5", "rk4") else "dopri5",
-                "tolerance": self.settings["tolerance"],
-                "max_nfe": self.settings["max_nfe"],
-                "ode_steps": self.settings["ode_substeps"],
-            }
-            path, _ = rollout(self.teacher, initial, grid, ode_settings, student=False)
-            final = path[-1]
-        else:
+        if preserve_single_interval:
+            grid = torch.tensor([t0, pos_targets[0]], dtype=torch.float32)
+            if self._is_ali_family:
+                ode_settings = {
+                    "batch_size": self.settings["batch_size"],
+                    "solver": self.settings["solver"] if self.settings["solver"] in ("dopri5", "rk4") else "dopri5",
+                    "tolerance": self.settings["tolerance"],
+                    "max_nfe": self.settings["max_nfe"],
+                    "ode_steps": self.settings["ode_substeps"],
+                }
+                path, _ = rollout(self.teacher, initial, grid, ode_settings, student=False)
+                return [path[-1]]
+
             from flow2pc.evaluation.metric_flow import _rollout, _teacher_ode_field
 
             velocity = _teacher_ode_field(self.teacher)
@@ -259,10 +368,122 @@ class ODETeacherAdapter:
                     "ode_substeps": self.settings["ode_substeps"],
                 },
             )
-            final = path[-1]
+            return [path[-1]]
+
+        t_ref_max = max(self._t_max, pos_targets[-1])
+        if self._is_ali_family:
+            solver = self.settings["solver"] if self.settings["solver"] in ("dopri5", "rk4") else "dopri5"
+            ode_steps = int(self.settings["ode_substeps"])
+            if solver == "rk4" and t_ref_max > t0 + 1e-12:
+                span_ratio = (pos_targets[-1] - t0) / (t_ref_max - t0)
+                ode_steps = max(1, int(round(ode_steps * span_ratio)))
+            ode_settings = {
+                "batch_size": self.settings["batch_size"],
+                "solver": solver,
+                "tolerance": self.settings["tolerance"],
+                "max_nfe": self.settings["max_nfe"],
+                "ode_steps": ode_steps,
+            }
+            grid = torch.tensor([t0, *pos_targets], dtype=torch.float32)
+            path, _ = rollout(self.teacher, initial, grid, ode_settings, student=False)
+            return [path[idx + 1] for idx in range(len(pos_targets))]
+
+        from flow2pc.evaluation.metric_flow import _rollout, _teacher_ode_field
+
+        velocity = _teacher_ode_field(self.teacher)
+        solver = self.settings["solver"]
+        if solver == "dopri5":
+            grid = torch.tensor([t0, *pos_targets], dtype=torch.float32)
+            path = _rollout(
+                velocity,
+                initial.flatten(1).to(self.device),
+                grid.to(self.device),
+                {
+                    "batch_size": self.settings["batch_size"],
+                    "solver": solver,
+                    "tolerance": self.settings["tolerance"],
+                    "max_nfe": self.settings["max_nfe"],
+                    "ode_substeps": self.settings["ode_substeps"],
+                },
+            )
+            return [path[idx + 1] for idx in range(len(pos_targets))]
+
+        dense_grid, wanted = _build_uniform_grid(
+            t0,
+            pos_targets,
+            t_ref_max,
+            int(self.settings["ode_substeps"]),
+        )
+        return _rollout_fixed_grid(
+            velocity,
+            initial.flatten(1).to(self.device),
+            dense_grid.to(self.device),
+            wanted,
+            self.settings,
+        )
+
+    @torch.no_grad()
+    def sample(self, n: int, t: float, seed: int) -> torch.Tensor:
+        key = (int(seed), int(n), float(t))
+        if key in self._cache:
+            return self._cache[key]
+        t0 = float(self.model_times[0])
+        t_target = float(t)
+        if t_target < t0 - 1e-12:
+            raise ValueError(f"Requested time {t_target} precedes initial time t_0={t0}")
+        initial = self._initial_batch(int(n), t_target, int(seed))
+        if abs(t_target - t0) <= 1e-12:
+            result = to_raw_tensor(initial, self.dataset)
+            self._cache[key] = result
+            return result
+        preserve_single = self._is_single_time_eval and (
+            not self.eval_times or abs(t_target - self.eval_times[0]) <= 1e-12
+        )
+        [final] = self._integrate_targets(
+            initial,
+            [t_target],
+            preserve_single_interval=preserve_single,
+        )
         result = to_raw_tensor(final, self.dataset)
         self._cache[key] = result
         return result
+
+    @torch.no_grad()
+    def sample_many(self, n: int, times: Sequence[float], seed: int) -> list[torch.Tensor]:
+        """Single-pass ODE rollout from t_0 through all requested `times` with uniform Δt."""
+        req_times = [float(t) for t in times]
+        if not req_times:
+            return []
+        if len(req_times) == 1:
+            return [self.sample(int(n), req_times[0], int(seed))]
+
+        key = (int(seed), int(n), tuple(req_times))
+        if key in self._multi_cache:
+            return self._multi_cache[key]
+
+        t0 = float(self.model_times[0])
+        if any(t < t0 - 1e-12 for t in req_times):
+            raise ValueError(f"Requested times {req_times} include a time preceding t_0={t0}")
+
+        initial = self._initial_batch(int(n), t0, int(seed))
+        initial_raw = to_raw_tensor(initial, self.dataset) if any(t <= t0 + 1e-12 for t in req_times) else None
+        pos_times = sorted({t for t in req_times if t > t0 + 1e-12})
+        raw_by_time: dict[float, torch.Tensor] = {}
+        if pos_times:
+            states = self._integrate_targets(
+                initial,
+                pos_times,
+                preserve_single_interval=False,
+            )
+            for t_val, state in zip(pos_times, states):
+                raw_by_time[t_val] = to_raw_tensor(state, self.dataset)
+
+        results = [
+            initial_raw if t <= t0 + 1e-12 else raw_by_time[t]
+            for t in req_times
+        ]
+        self._multi_cache[key] = results
+        return results
 
     def log_prob(self, x: torch.Tensor, t: float) -> torch.Tensor | None:
         return None

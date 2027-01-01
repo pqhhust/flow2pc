@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import yaml
 
+from flow2pc.experiments.e2_1.metrics import resolve_bank_rollout_mode
 from flow2pc.experiments.e2_1.runner import _resolve_selection
 from flow2pc.experiments.e2_2.adapters import (
     Flow2PCConditionalStudent,
@@ -151,6 +152,17 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             return result
 
         real_data = RealHeldoutData(dataset, indices, settings["reference_split"])
+        teacher_adapter = TeacherSampleAdapter(
+            method,
+            teacher,
+            dataset,
+            settings,
+            device=exec_device,
+            eval_times=eval_model_times,
+        )
+        effective_rollout_mode = resolve_bank_rollout_mode(
+            settings["bank_rollout_mode"], len(eval_model_times), teacher_adapter
+        )
         audit = [
             {
                 "experiment": "e2_2",
@@ -176,6 +188,8 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 "n_conditional_samples": settings["n_conditional_samples"],
                 "bandwidth_m_mode": settings["bandwidth_m_mode"],
                 "cv_max_points": settings["cv_max_points"],
+                "bank_rollout_mode_requested": settings["bank_rollout_mode"],
+                "bank_rollout_mode": effective_rollout_mode,
                 "kde_bank_sizes": ",".join(str(m) for m in settings["kde_bank_sizes"]),
                 "device": exec_device,
                 "status": "ready",
@@ -189,9 +203,6 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             atomic_json(output / "dataset_contract.json", dataset.contract())
 
         logger = LocalLogger(output, config, append=(output / "metrics.jsonl").is_file())
-        teacher_adapter = TeacherSampleAdapter(
-            method, teacher, dataset, settings, device=exec_device
-        )
         student_adapter = Flow2PCConditionalStudent(
             method,
             student,
@@ -207,7 +218,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             f"{settings['kde_bank_sizes']} vs Flow2PC at {len(indices)} times x "
             f"{len(settings['mask_ratios'])} ratios (K={settings['masks_per_ratio']}, "
             f"S={settings['n_conditional_samples']}, batch={settings['query_batch_size']}, "
-            f"{len(settings['seeds'])} seeds, device={exec_device})",
+            f"rollout={effective_rollout_mode}, {len(settings['seeds'])} seeds, device={exec_device})",
             flush=True,
         )
         evaluation = benchmark_conditional_queries(
@@ -231,6 +242,7 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             metadata={"experiment": "e2_2", "dataset": config["dataset"], "device": exec_device},
             bandwidth_m_mode=settings["bandwidth_m_mode"],
             cv_max_points=settings["cv_max_points"],
+            bank_rollout_mode=settings["bank_rollout_mode"],
         )
 
         write_outputs(output, evaluation)
@@ -266,10 +278,16 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
             "n_conditional_samples": settings["n_conditional_samples"],
             "bandwidth_m_mode": settings["bandwidth_m_mode"],
             "cv_max_points": settings["cv_max_points"],
+            "bank_rollout_mode_requested": settings["bank_rollout_mode"],
+            "bank_rollout_mode": effective_rollout_mode,
             "latency_note": (
                 "Infer_Latency_ms = warm conditional-mean latency (ms/q). Cold_Infer_Latency_ms "
-                "amortizes per-t Setup_Time_s (ODE bank generation for Cond. KDE; GPU move + "
-                "prepare(t) for Flow2PC) over all conditional-mean queries at t."
+                "amortizes per-t Setup_Time_s (ODE bank generation + optional CV for Cond. KDE; "
+                "per-t prepare(t) for resident Flow2PC) over all conditional-mean queries at t. "
+                "Under bank_rollout_mode='multi_time' (used by 'auto' when |T_eval| > 1), one "
+                "shared ODE rollout from t_0 covers all evaluated times per (seed, M) and each t "
+                "receives its equal share rollout_s / |T_eval| in by_time.csv; under 'single_time' "
+                "(always used when |T_eval| == 1), each t integrates on demand from t_0."
             ),
             "vram_note": (
                 "Peak_VRAM_GB = query-time static + dynamic peak VRAM. ode_bank_peak_vram_gb = "

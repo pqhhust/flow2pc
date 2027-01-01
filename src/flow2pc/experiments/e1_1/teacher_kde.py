@@ -89,6 +89,22 @@ def evaluate_teacher_kde_nll(
     names = {int(m): format_kde_name(teacher_name, int(m)) for m in bank_sizes}
     per_seed: list[dict] = []
 
+    use_multi = len(times) > 1 and callable(getattr(teacher, "sample_many", None))
+    banks_by_key: dict[tuple[int, int, int], torch.Tensor] = {}
+    if use_multi:
+        time_floats = [float(t) for t in times]
+        for seed in seeds:
+            seed_int = int(seed)
+            for m_size in bank_sizes:
+                m_int = int(m_size)
+                banks_list = teacher.sample_many(m_int, time_floats, seed_int)
+                if len(banks_list) != len(time_floats):
+                    raise ValueError(
+                        f"Teacher sample_many returned {len(banks_list)} banks, expected {len(time_floats)}"
+                    )
+                for pos, bank in enumerate(banks_list):
+                    banks_by_key[(pos, seed_int, m_int)] = bank
+
     for pos, t in enumerate(times):
         t_float = float(t)
         t_phys = float(physical_times[pos]) if physical_times is not None else t_float
@@ -101,7 +117,11 @@ def evaluate_teacher_kde_nll(
                 x_real = x_real[:, None]
             for m_size in bank_sizes:
                 m_int = int(m_size)
-                bank = teacher.sample(m_int, t_float, seed_int)
+                bank = (
+                    banks_by_key.pop((pos, seed_int, m_int))
+                    if use_multi
+                    else teacher.sample(m_int, t_float, seed_int)
+                )
                 bank = bank if torch.is_tensor(bank) else torch.as_tensor(bank, dtype=torch.float64)
                 if bank.ndim == 1:
                     bank = bank[:, None]

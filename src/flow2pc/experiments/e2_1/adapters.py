@@ -128,18 +128,37 @@ class RealHeldoutData:
 class TeacherSampleAdapter:
     """Frozen ODE Teacher adapter (`MFM`, `MMFM`, `OTP-FM`, `ALI-CFM`) implementing `Teacher.sample(M, t, seed)`."""
 
-    def __init__(self, method: str, teacher, dataset, settings: dict, *, device: str):
+    def __init__(
+        self,
+        method: str,
+        teacher,
+        dataset,
+        settings: dict,
+        *,
+        device: str,
+        eval_times: Sequence[float] | None = None,
+    ):
         self.backbone = backbone_display_name(method)
         self.name = self.backbone
         self._ode_adapter = ODETeacherAdapter(
-            method, teacher, dataset, settings, device=device
+            method,
+            teacher,
+            dataset,
+            settings,
+            device=device,
+            eval_times=eval_times,
         )
         self.teacher = teacher
         self._cache = self._ode_adapter._cache
+        self._multi_cache = self._ode_adapter._multi_cache
 
     @torch.no_grad()
     def sample(self, M: int, t: float, seed: int) -> torch.Tensor:
         return self._ode_adapter.sample(int(M), float(t), int(seed))
+
+    @torch.no_grad()
+    def sample_many(self, M: int, times: Sequence[float], seed: int) -> list[torch.Tensor]:
+        return self._ode_adapter.sample_many(int(M), times, int(seed))
 
 
 class Flow2PCMarginalStudent:

@@ -39,6 +39,7 @@ TABLE_COLUMNS = (
 )
 MASK_MODES = ("random", "exhaustive", "auto")
 KDE_BANDWIDTH_COUNTS = ("nominal", "unique")
+BANK_ROLLOUT_MODES = ("auto", "multi_time", "single_time")
 MAX_EXHAUSTIVE_MASKS = 100_000
 AUTO_EXHAUSTIVE_MAX_DIM = 5
 
@@ -355,10 +356,35 @@ def _move_if_supported(obj: object, device: torch.device | str) -> None:
         mover(device)
 
 
+def resolve_bank_rollout_mode(mode: str, n_times: int, teacher: object) -> str:
+    """Resolve Phase-1 ODE bank rollout mode for a given evaluation grid and teacher."""
+    if mode not in BANK_ROLLOUT_MODES:
+        raise ValueError(f"bank_rollout_mode must be one of {BANK_ROLLOUT_MODES}, got {mode!r}")
+    if int(n_times) <= 1 or mode == "single_time":
+        return "single_time"
+    has_multi = callable(getattr(teacher, "sample_many", None))
+    if mode == "multi_time":
+        if not has_multi:
+            raise ValueError(
+                "bank_rollout_mode='multi_time' requires the teacher adapter to implement "
+                "sample_many(M, times, seed)"
+            )
+        return "multi_time"
+    return "multi_time" if has_multi else "single_time"
+
+
+def _clear_teacher_caches(teacher: object) -> None:
+    for obj in (teacher, getattr(teacher, "_ode_adapter", None)):
+        if obj is None:
+            continue
+        for attr in ("_cache", "_multi_cache"):
+            cache = getattr(obj, attr, None)
+            if isinstance(cache, dict):
+                cache.clear()
+
+
 def _release_teacher_gpu(teacher: object, is_cuda: bool) -> None:
-    cache = getattr(teacher, "_cache", None)
-    if isinstance(cache, dict):
-        cache.clear()
+    _clear_teacher_caches(teacher)
     _move_if_supported(teacher, "cpu")
     inner = getattr(teacher, "teacher", None)
     if inner is not None:
@@ -473,6 +499,7 @@ def benchmark_marginal_queries(
     metadata: dict | None = None,
     mask_mode: str = "random",
     kde_bandwidth_count: str = "nominal",
+    bank_rollout_mode: str = "auto",
 ) -> dict[str, list[dict]]:
     """Run E2.1 Marginal Query Efficiency evaluation across backbones, times, ratios, and seeds.
 
@@ -483,10 +510,17 @@ def benchmark_marginal_queries(
         The bank cost is amortized over every (mask, point) query at t, so it depends on the
         query workload; it is therefore also reported unamortized:
       - `bank_generation_ms_per_time`: ODE bank generation time for one time point t
-        (total over evaluated times / number of times; KDE needs a separate bank per t);
+        (total over evaluated times / number of times);
       - time-to-first-batch (`time_to_first_batch_ms`): a query arrives at a t with no cached
         bank; KDE must generate the ODE bank for that t and then answer one query batch of
         `query_batch_size` points, Flow2PC answers the batch directly.
+    `bank_rollout_mode` separates multi-time shared rollout from single-time on-demand rollout:
+      - `"auto"` (default): uses `"multi_time"` when `len(times) > 1` and the teacher exposes
+        `sample_many(M, times, seed)`, and `"single_time"` otherwise (`len(times) == 1` is
+        always `"single_time"` to preserve single-holdout semantics);
+      - `"multi_time"`: runs ONE shared ODE rollout through all `times` per `(seed, M)` and
+        charges each time point its amortized share `rollout_ms / len(times)` in `by_time.csv`;
+      - `"single_time"`: integrates `t_0 -> t` independently per time point `t` on demand.
     VRAM is reported as both warm query peak (`peak_vram_gb`) and cold peak
     (`cold_vram_gb = max(ode_bank_peak_vram_gb, peak_vram_gb)`), where `ode_bank_peak_vram_gb`
     is the PyTorch `max_memory_allocated` peak during Phase-1 teacher ODE sample-bank generation
@@ -514,6 +548,8 @@ def benchmark_marginal_queries(
         raise ValueError(f"mask_mode must be one of {MASK_MODES}")
     if kde_bandwidth_count not in KDE_BANDWIDTH_COUNTS:
         raise ValueError(f"kde_bandwidth_count must be one of {KDE_BANDWIDTH_COUNTS}")
+    if bank_rollout_mode not in BANK_ROLLOUT_MODES:
+        raise ValueError(f"bank_rollout_mode must be one of {BANK_ROLLOUT_MODES}")
 
     target_device = torch.device(device)
     is_cuda = target_device.type == "cuda"
@@ -566,10 +602,11 @@ def benchmark_marginal_queries(
     raw_rows: list[dict] = []
     method_order: list[tuple[str, str]] = []
     # Timed teacher sample-bank generation (ms), peak VRAM (GB), and distinct-row counts
-    # per (backbone, t, seed, M).
+    # per (backbone, t, seed, M), plus resolved Phase-1 rollout mode per backbone.
     bank_ms: dict[tuple[str, int, int, int], float] = {}
     bank_vram_gb: dict[tuple[str, int, int, int], float] = {}
     bank_unique: dict[tuple[str, int, int, int], int] = {}
+    bundle_rollout_mode: dict[str, str] = {}
 
     # Park all students on CPU upfront so they do not occupy GPU VRAM during KDE runs.
     for bundle in bundles:
@@ -577,6 +614,8 @@ def benchmark_marginal_queries(
     if is_cuda:
         gc.collect()
         torch.cuda.empty_cache()
+
+    time_floats = [float(t) for t in times]
 
     for bundle in bundles:
         backbone = bundle.backbone
@@ -586,27 +625,32 @@ def benchmark_marginal_queries(
             method_order.append((backbone, kde_names[m]))
         method_order.append((backbone, student_name))
 
+        effective_rollout_mode = resolve_bank_rollout_mode(
+            bank_rollout_mode, len(time_floats), bundle.teacher
+        )
+        bundle_rollout_mode[backbone] = effective_rollout_mode
+
         # Phase 1 (separately timed & peak-VRAM measured): pre-generate Teacher sample banks,
         # store on CPU. One untimed warm-up draw with an unused (n, seed) key absorbs CUDA/kernel
         # start-up without populating the adapter cache for the timed (M, t, seed) keys.
-        _ = bundle.teacher.sample(2, float(times[0]), 2**32 - 1)
-        teacher_cache = getattr(bundle.teacher, "_cache", None)
-        if isinstance(teacher_cache, dict):
-            teacher_cache.clear()
+        if effective_rollout_mode == "multi_time":
+            _ = bundle.teacher.sample_many(2, time_floats, 2**32 - 1)
+        else:
+            _ = bundle.teacher.sample(2, time_floats[0], 2**32 - 1)
+        _clear_teacher_caches(bundle.teacher)
         if is_cuda:
             gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.synchronize(target_device)
         banks_cpu: dict[tuple[int, int, int], torch.Tensor] = {}
-        for pos, t in enumerate(times):
-            t_float = float(t)
+        if effective_rollout_mode == "multi_time":
             for seed_int in seed_list:
                 for m_size in bank_sizes:
                     if is_cuda:
                         torch.cuda.synchronize(target_device)
                         torch.cuda.reset_peak_memory_stats(target_device)
                     t_bank = time.perf_counter()
-                    bank = bundle.teacher.sample(m_size, t_float, seed_int)
+                    banks_list = bundle.teacher.sample_many(m_size, time_floats, seed_int)
                     if is_cuda:
                         torch.cuda.synchronize(target_device)
                         ode_peak_gb = float(torch.cuda.max_memory_allocated(target_device)) / float(
@@ -614,21 +658,61 @@ def benchmark_marginal_queries(
                         )
                     else:
                         ode_peak_gb = 0.0
-                    bank_ms[(backbone, pos, seed_int, m_size)] = (time.perf_counter() - t_bank) * 1000.0
-                    bank_vram_gb[(backbone, pos, seed_int, m_size)] = ode_peak_gb
-                    bank_clean = _as_clean_2d_cpu(
-                        bank,
-                        dtype,
-                        f"{backbone}.sample(M={m_size}, t={t_float}, seed={seed_int})",
-                    )
-                    del bank
-                    if bank_clean.shape != (m_size, dim):
+                    rollout_ms = (time.perf_counter() - t_bank) * 1000.0
+                    if len(banks_list) != len(time_floats):
                         raise ValueError(
-                            f"Teacher {backbone} returned bank shape {tuple(bank_clean.shape)}, "
-                            f"expected {(m_size, dim)}"
+                            f"Teacher {backbone}.sample_many returned {len(banks_list)} banks, "
+                            f"expected {len(time_floats)}"
                         )
-                    banks_cpu[(pos, seed_int, m_size)] = bank_clean
-                    bank_unique[(backbone, pos, seed_int, m_size)] = count_unique_rows(bank_clean)
+                    share_ms = rollout_ms / float(len(time_floats))
+                    for pos, bank in enumerate(banks_list):
+                        bank_clean = _as_clean_2d_cpu(
+                            bank,
+                            dtype,
+                            f"{backbone}.sample_many(M={m_size}, t={time_floats[pos]}, seed={seed_int})",
+                        )
+                        if bank_clean.shape != (m_size, dim):
+                            raise ValueError(
+                                f"Teacher {backbone} returned bank shape {tuple(bank_clean.shape)}, "
+                                f"expected {(m_size, dim)}"
+                            )
+                        banks_cpu[(pos, seed_int, m_size)] = bank_clean
+                        bank_ms[(backbone, pos, seed_int, m_size)] = share_ms
+                        bank_vram_gb[(backbone, pos, seed_int, m_size)] = ode_peak_gb
+                        bank_unique[(backbone, pos, seed_int, m_size)] = count_unique_rows(bank_clean)
+                    del banks_list
+        else:
+            for pos, t in enumerate(time_floats):
+                t_float = float(t)
+                for seed_int in seed_list:
+                    for m_size in bank_sizes:
+                        if is_cuda:
+                            torch.cuda.synchronize(target_device)
+                            torch.cuda.reset_peak_memory_stats(target_device)
+                        t_bank = time.perf_counter()
+                        bank = bundle.teacher.sample(m_size, t_float, seed_int)
+                        if is_cuda:
+                            torch.cuda.synchronize(target_device)
+                            ode_peak_gb = float(torch.cuda.max_memory_allocated(target_device)) / float(
+                                1024**3
+                            )
+                        else:
+                            ode_peak_gb = 0.0
+                        bank_ms[(backbone, pos, seed_int, m_size)] = (time.perf_counter() - t_bank) * 1000.0
+                        bank_vram_gb[(backbone, pos, seed_int, m_size)] = ode_peak_gb
+                        bank_clean = _as_clean_2d_cpu(
+                            bank,
+                            dtype,
+                            f"{backbone}.sample(M={m_size}, t={t_float}, seed={seed_int})",
+                        )
+                        del bank
+                        if bank_clean.shape != (m_size, dim):
+                            raise ValueError(
+                                f"Teacher {backbone} returned bank shape {tuple(bank_clean.shape)}, "
+                                f"expected {(m_size, dim)}"
+                            )
+                        banks_cpu[(pos, seed_int, m_size)] = bank_clean
+                        bank_unique[(backbone, pos, seed_int, m_size)] = count_unique_rows(bank_clean)
 
         if release_teachers_after_sampling:
             _release_teacher_gpu(bundle.teacher, is_cuda)
@@ -816,6 +900,7 @@ def benchmark_marginal_queries(
                     "latency_ms_per_query": lat_q,
                     "latency_ms_per_batch": lat_b,
                     "bank_generation_ms": gen_ms,
+                    "bank_rollout_mode": bundle_rollout_mode[backbone],
                     "cold_latency_ms_per_query": cold_lat_q,
                     "bank_generation_ms_per_time": gen_ms_per_t,
                     "time_to_first_batch_ms": ttfb_ms,
@@ -936,8 +1021,13 @@ def benchmark_marginal_queries(
         t_phys = float(physical_times[pos]) if physical_times is not None else t_float
         t_idx = int(time_indices[pos]) if time_indices is not None else pos
         for backbone, method_name in method_order:
-            per_seed_t_nll, per_seed_t_lat, per_seed_t_spd, per_seed_t_vram = [], [], [], []
+            per_seed_t_nll, per_seed_t_lat, per_seed_t_lat_b, per_seed_t_spd = [], [], [], []
             per_seed_t_bank: list[float] = []
+            per_seed_t_cold_lat: list[float] = []
+            per_seed_t_cold_spd: list[float] = []
+            per_seed_t_ttfb: list[float] = []
+            per_seed_t_ttfb_spd: list[float] = []
+            per_seed_t_vram: list[float] = []
             per_seed_t_ode_vram: list[float] = []
             per_seed_t_cold_vram: list[float] = []
             for seed_int in seed_list:
@@ -950,10 +1040,22 @@ def benchmark_marginal_queries(
                     and x["time_index"] == t_idx
                 ]
                 per_seed_t_nll.append(float(np.mean([x["marginal_nll"] for x in sub])))
-                lat_s = float(sum(x["elapsed_ms"] for x in sub)) / float(
-                    sum(x["n_points_queried"] for x in sub)
-                )
+                total_ms_t = float(sum(x["elapsed_ms"] for x in sub))
+                total_pts_t = int(sum(x["n_points_queried"] for x in sub))
+                total_batches_t = int(sum(x["n_batches_queried"] for x in sub))
+                lat_s = total_ms_t / float(total_pts_t)
+                lat_b_s = total_ms_t / float(total_batches_t)
+                m_size_t = int(sub[0]["bank_size"])
+                bank_t = bank_ms[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
+                cold_lat_s = (total_ms_t + bank_t) / float(total_pts_t)
+                ttfb_s = bank_t + lat_b_s
+
                 per_seed_t_lat.append(lat_s)
+                per_seed_t_lat_b.append(lat_b_s)
+                per_seed_t_bank.append(bank_t)
+                per_seed_t_cold_lat.append(cold_lat_s)
+                per_seed_t_ttfb.append(ttfb_s)
+
                 ref_sub = [
                     x
                     for x in raw_rows
@@ -962,24 +1064,36 @@ def benchmark_marginal_queries(
                     and x["seed"] == seed_int
                     and x["time_index"] == t_idx
                 ]
-                ref_lat_s = float(sum(x["elapsed_ms"] for x in ref_sub)) / float(
-                    sum(x["n_points_queried"] for x in ref_sub)
-                )
+                ref_total_ms_t = float(sum(x["elapsed_ms"] for x in ref_sub))
+                ref_total_pts_t = int(sum(x["n_points_queried"] for x in ref_sub))
+                ref_total_batches_t = int(sum(x["n_batches_queried"] for x in ref_sub))
+                ref_lat_s = ref_total_ms_t / float(ref_total_pts_t)
+                ref_lat_b_s = ref_total_ms_t / float(ref_total_batches_t)
+                ref_bank_t = bank_ms[(backbone, pos, seed_int, ref_bank_size)]
+                ref_cold_lat_s = (ref_total_ms_t + ref_bank_t) / float(ref_total_pts_t)
+                ref_ttfb_s = ref_bank_t + ref_lat_b_s
+
                 if lat_s > 0.0:
                     per_seed_t_spd.append(ref_lat_s / lat_s)
+                if cold_lat_s > 0.0:
+                    per_seed_t_cold_spd.append(ref_cold_lat_s / cold_lat_s)
+                if ttfb_s > 0.0:
+                    per_seed_t_ttfb_spd.append(ref_ttfb_s / ttfb_s)
+
                 t_vram = float(max(x["peak_vram_gb"] for x in sub))
-                m_size_t = int(sub[0]["bank_size"])
                 ode_t_vram = bank_vram_gb[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
                 per_seed_t_vram.append(t_vram)
                 per_seed_t_ode_vram.append(ode_t_vram)
                 per_seed_t_cold_vram.append(float(max(ode_t_vram, t_vram)))
-                per_seed_t_bank.append(
-                    bank_ms[(backbone, pos, seed_int, m_size_t)] if m_size_t > 0 else 0.0
-                )
             nll_m, nll_s = _mean_std(per_seed_t_nll, ddof=std_ddof)
             bank_t_m, bank_t_s = _mean_std(per_seed_t_bank, ddof=std_ddof)
             lat_m, lat_s = _mean_std(per_seed_t_lat, ddof=std_ddof)
+            lat_b_m, lat_b_s = _mean_std(per_seed_t_lat_b, ddof=std_ddof)
             spd_m, spd_s = _mean_std(per_seed_t_spd, ddof=std_ddof)
+            cold_lat_m, cold_lat_s = _mean_std(per_seed_t_cold_lat, ddof=std_ddof)
+            cold_spd_m, cold_spd_s = _mean_std(per_seed_t_cold_spd, ddof=std_ddof)
+            ttfb_m, ttfb_s = _mean_std(per_seed_t_ttfb, ddof=std_ddof)
+            ttfb_spd_m, ttfb_spd_s = _mean_std(per_seed_t_ttfb_spd, ddof=std_ddof)
             vram_m, vram_s = _mean_std(per_seed_t_vram, ddof=std_ddof)
             ode_vram_m, ode_vram_s = _mean_std(per_seed_t_ode_vram, ddof=std_ddof)
             cold_vram_m, cold_vram_s = _mean_std(per_seed_t_cold_vram, ddof=std_ddof)
@@ -993,18 +1107,42 @@ def benchmark_marginal_queries(
                     "physical_time": t_phys,
                     "state_dim": dim,
                     "n_seeds": len(seed_list),
+                    "bank_rollout_mode": bundle_rollout_mode[backbone],
                     "marginal_nll_mean": nll_m,
                     "marginal_nll_std": nll_s,
                     "marginal_nll_formatted": format_mean_std(nll_m, nll_s, precision=4),
                     "latency_ms_per_query_mean": lat_m,
                     "latency_ms_per_query_std": lat_s,
                     "latency_ms_per_query_formatted": format_mean_std(lat_m, lat_s, precision=4),
+                    "latency_ms_per_batch_mean": lat_b_m,
+                    "latency_ms_per_batch_std": lat_b_s,
+                    "latency_ms_per_batch_formatted": format_mean_std(lat_b_m, lat_b_s, precision=4),
                     "speedup_mean": spd_m,
                     "speedup_std": spd_s,
                     "speedup_formatted": format_mean_std(spd_m, spd_s, precision=2, suffix="×"),
                     "bank_generation_ms_mean": bank_t_m,
                     "bank_generation_ms_std": bank_t_s,
                     "bank_generation_ms_formatted": format_mean_std(bank_t_m, bank_t_s, precision=2),
+                    "cold_latency_ms_per_query_mean": cold_lat_m,
+                    "cold_latency_ms_per_query_std": cold_lat_s,
+                    "cold_latency_ms_per_query_formatted": format_mean_std(
+                        cold_lat_m, cold_lat_s, precision=4
+                    ),
+                    "cold_speedup_mean": cold_spd_m,
+                    "cold_speedup_std": cold_spd_s,
+                    "cold_speedup_formatted": format_mean_std(
+                        cold_spd_m, cold_spd_s, precision=2, suffix="×"
+                    ),
+                    "time_to_first_batch_ms_mean": ttfb_m,
+                    "time_to_first_batch_ms_std": ttfb_s,
+                    "time_to_first_batch_ms_formatted": format_mean_std(
+                        ttfb_m, ttfb_s, precision=2
+                    ),
+                    "time_to_first_batch_speedup_mean": ttfb_spd_m,
+                    "time_to_first_batch_speedup_std": ttfb_spd_s,
+                    "time_to_first_batch_speedup_formatted": format_mean_std(
+                        ttfb_spd_m, ttfb_spd_s, precision=2, suffix="×"
+                    ),
                     "peak_vram_gb_mean": vram_m,
                     "peak_vram_gb_std": vram_s,
                     "peak_vram_gb_formatted": format_mean_std(vram_m, vram_s, precision=4),
@@ -1121,6 +1259,7 @@ def benchmark_marginal_queries(
                 "bank_unique_rows_mean": uniq_m,
                 "mask_mode": mask_mode,
                 "kde_bandwidth_count": kde_bandwidth_count,
+                "bank_rollout_mode": bundle_rollout_mode[backbone],
                 "peak_vram_gb_mean": vram_m,
                 "peak_vram_gb_std": vram_s,
                 "peak_vram_gb_formatted": vram_fmt,

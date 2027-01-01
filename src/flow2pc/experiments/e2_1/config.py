@@ -32,6 +32,10 @@ DEFAULTS = {
     # "nominal" (historical) uses M in Scott's factor; "unique" uses the number of distinct
     # teacher bank rows (banks larger than the t_0 source pool repeat ODE states).
     "kde_bandwidth_count": "nominal",
+    # "auto" uses a single shared ODE rollout across all evaluated times when |T_eval| > 1
+    # (and single-time on-demand rollout when |T_eval| == 1); "multi_time" forces shared
+    # multi-time rollout; "single_time" forces per-time on-demand rollout from t_0.
+    "bank_rollout_mode": "auto",
 }
 
 
@@ -111,6 +115,8 @@ def resolve(value: dict) -> dict:
         raise ValueError("evaluation.mask_mode must be random, exhaustive, or auto")
     if result["kde_bandwidth_count"] not in ("nominal", "unique"):
         raise ValueError("evaluation.kde_bandwidth_count must be nominal or unique")
+    if result["bank_rollout_mode"] not in ("auto", "multi_time", "single_time"):
+        raise ValueError("evaluation.bank_rollout_mode must be auto, multi_time, or single_time")
 
     indices = result["time_indices"]
     if indices is not None and (

@@ -14,7 +14,7 @@ from flow2pc.experiments.e2_1.adapters import (
     resolve_e2_1_device, select_time_indices,
 )
 from flow2pc.experiments.e2_1.metrics import (
-    _as_clean_2d_cpu, _release_teacher_gpu, count_unique_rows,
+    _as_clean_2d_cpu, _clear_teacher_caches, _release_teacher_gpu, count_unique_rows,
     generate_observation_masks, kde_marginal_log_prob,
 )
 from flow2pc.experiments.e2_1.runner import _resolve_selection
@@ -24,7 +24,7 @@ from flow2pc.experiments.e2_2.kde import (
 )
 from flow2pc.experiments.e2_2.masks import build_mask_groups, mask_tensor
 from flow2pc.experiments.e2_3.metrics import (
-    K_VALUES, markdown, query_worklist, run_prefixes, summarize, timed,
+    K_VALUES, markdown, query_worklist, run_prefixes, summarize, summarize_by_time, timed,
 )
 from flow2pc.experiments.io import write_csv
 from flow2pc.experiments.selection import identity, implementation_identity, read_json
@@ -63,7 +63,7 @@ def _teacher_workload(adapter, x_cpu, masks_cpu, worklist, t, seed, kind,
     # Warm-up key is disjoint from the timed bank key. Clear cache to prevent a
     # previous workload at the same t/seed from making the ODE setup a cache hit.
     adapter.sample(2, t, 2**32 - 1)
-    adapter._cache.clear()
+    _clear_teacher_caches(adapter)
     masks_gpu = [mask.to(device) for mask in masks_cpu]
     x_gpu = x_cpu.to(device=device, dtype=dtype)
 
@@ -96,13 +96,14 @@ def _teacher_workload(adapter, x_cpu, masks_cpu, worklist, t, seed, kind,
         query = lambda xb, mask: kde_conditional_mean(
             xb, bank_gpu, mask, counts[mask_ids[id(mask)]],
         )
+    warm_batch = x_gpu[: min(int(settings["query_batch_size"]), len(x_gpu))]
     with torch.no_grad():
         for _ in range(settings["warmup_iters"]):
-            query(x_gpu[:1], masks_gpu[0])  # query-kernel warm-up, outside clock
+            query(warm_batch, masks_gpu[0])  # query-kernel warm-up at query batch size, outside clock
         rows = run_prefixes(query, x_gpu, masks_gpu, worklist,
                             settings["query_batch_size"], device)
     del bank_gpu, x_gpu
-    adapter._cache.clear()
+    _clear_teacher_caches(adapter)
     return setup_ms, rows, unique
 
 
@@ -117,16 +118,9 @@ def _student_workload(student, x_cpu, masks_cpu, worklist, t, kind,
 
     def prepare():
         student.to(device)
-        with torch.no_grad():
-            if kind == "conditional_mean":
+        if kind == "conditional_mean":
+            with torch.no_grad():
                 student.prepare(t)
-            else:
-                pc = student.pc
-                t_tensor = torch.as_tensor(t, device=device, dtype=next(pc.parameters()).dtype)
-                if student.is_hclt:
-                    pc._leaf_component_parameters(t_tensor)
-                else:
-                    pc.leaf_parameters(t_tensor)
 
     # Separate untimed warm-up of the transfer and preparation kernels.
     prepare()
@@ -136,8 +130,9 @@ def _student_workload(student, x_cpu, masks_cpu, worklist, t, kind,
     setup_ms, _ = timed(device, prepare)
     query = (lambda xb, mask: student.marginal_log_prob(xb, mask, t)) if kind == "marginal_log_prob" \
         else (lambda xb, mask: student.conditional_mean(xb, mask, t))
+    warm_batch = x_gpu[: min(int(settings["query_batch_size"]), len(x_gpu))]
     for _ in range(settings["warmup_iters"]):
-        query(x_gpu[:1], masks_gpu[0])  # separate untimed query warm-up
+        query(warm_batch, masks_gpu[0])  # separate untimed query warm-up at query batch size
     rows = run_prefixes(query, x_gpu, masks_gpu, worklist,
                         settings["query_batch_size"], device)
     student.to("cpu")
@@ -188,10 +183,18 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         teacher, pc, dataset = load_e2_1_pair(runtime_config, selection)
         model_times, physical_times, _ = dataset_times(dataset)
         indices = select_time_indices(dataset, settings)
+        eval_model_times = [float(model_times[i]) for i in indices]
         data = RealHeldoutData(dataset, indices, settings["reference_split"])
         method = config["teacher"]["name"]
         backbone = backbone_display_name(method)
-        adapter = TeacherSampleAdapter(method, teacher, dataset, settings, device=resolved_device)
+        adapter = TeacherSampleAdapter(
+            method,
+            teacher,
+            dataset,
+            settings,
+            device=resolved_device,
+            eval_times=eval_model_times,
+        )
         pc.to("cpu")
         records, audit = [], []
         cases = []
@@ -203,8 +206,10 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                 for kind in ("marginal_log_prob", "conditional_mean"):
                     if kind == "conditional_mean" and dataset.dim < 2:
                         audit.append({"dataset": config["dataset"], "backbone": backbone,
-                                      "query_type": kind, "time_index": index, "seed": seed,
-                                      "status": "not_applicable", "reason": "D=1 has no nonempty observed/hidden split"})
+                                      "query_type": kind, "time_index": index,
+                                      "model_time": t, "physical_time": physical_times[index],
+                                      "seed": seed, "status": "not_applicable",
+                                      "reason": "D=1 has no nonempty observed/hidden split"})
                         continue
                     masks = _masks(int(dataset.dim), seed, kind, settings)
                     worklist = query_worklist(len(x_cpu), len(masks))
@@ -244,13 +249,21 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
                     time_index=index, model_time=t, physical_time=physical_times[index],
                     seed=seed, method="Flow2PC", setup_ms=setup, query_rows=rows)
             del student
-        table = summarize(records)
+        table = summarize(records, std_ddof=settings["std_ddof"])
+        seen_na: set[tuple[str, str, str]] = set()
         for item in audit:
             if item["status"] == "not_applicable":
-                na = {"Dataset": item["dataset"], "Backbone": item["backbone"],
-                      "Query type": item["query_type"]}
+                na_key = (item["dataset"], item["backbone"], item["query_type"])
+                if na_key in seen_na:
+                    continue
+                seen_na.add(na_key)
+                na = {
+                    "Dataset": item["dataset"],
+                    "Backbone": item["backbone"],
+                    "Query type": item["query_type"],
+                    "Setup (KDE 1k / Flow2PC) ms": "N/A",
+                }
                 for k in K_VALUES:
-                    na[f"Setup K={k} (KDE 1k / Flow2PC) ms"] = "N/A"
                     na[f"Total K={k} (KDE 1k / Flow2PC) ms"] = "N/A"
                     na[f"Winner K={k}"] = "N/A"
                 na["Break-even K"] = item["reason"]
@@ -259,6 +272,39 @@ def _run(config: dict, selection: dict, output: Path) -> dict:
         write_csv(output / "raw_records.csv", records)
         write_csv(output / "dataset_audit.csv", audit)
         write_csv(output / "table.csv", table)
+        if len(indices) > 1:
+            by_time = summarize_by_time(records, std_ddof=settings["std_ddof"])
+            seen_na_time: set[tuple[str, str, str, int]] = set()
+            for item in audit:
+                if item["status"] == "not_applicable":
+                    na_t_key = (
+                        item["dataset"],
+                        item["backbone"],
+                        item["query_type"],
+                        int(item["time_index"]),
+                    )
+                    if na_t_key in seen_na_time:
+                        continue
+                    seen_na_time.add(na_t_key)
+                    t_idx_val = int(item["time_index"])
+                    na_t = {
+                        "Dataset": item["dataset"],
+                        "Backbone": item["backbone"],
+                        "Query type": item["query_type"],
+                        "Time index": t_idx_val,
+                        "Model time": float(model_times[t_idx_val]),
+                        "Physical time": float(physical_times[t_idx_val]),
+                        "Setup (KDE 1k / Flow2PC) ms": "N/A",
+                    }
+                    for k in K_VALUES:
+                        na_t[f"Total K={k} (KDE 1k / Flow2PC) ms"] = "N/A"
+                        na_t[f"Winner K={k}"] = "N/A"
+                    na_t["Break-even K"] = item["reason"]
+                    by_time.append(na_t)
+            by_time.sort(
+                key=lambda row: (row["Dataset"], row["Backbone"], row["Query type"], row["Time index"])
+            )
+            write_csv(output / "by_time.csv", by_time)
         with atomic_path(output / "table.md") as path:
             path.write_text(markdown(table))
         result = {"experiment": "e2_3", "dataset": config["dataset"],

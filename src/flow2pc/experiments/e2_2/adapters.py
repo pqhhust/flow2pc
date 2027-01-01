@@ -125,9 +125,16 @@ class Flow2PCConditionalStudent:
     def dtype(self) -> torch.dtype:
         return next(self.pc.parameters()).dtype
 
-    def to(self, device: torch.device | str) -> "Flow2PCConditionalStudent":
+    def to(
+        self,
+        device: torch.device | str,
+        dtype: torch.dtype | None = None,
+    ) -> "Flow2PCConditionalStudent":
         target = torch.device(device)
-        self.pc.to(target)
+        if dtype is None:
+            self.pc.to(target)
+        else:
+            self.pc.to(device=target, dtype=dtype)
         self.raw_shift = self.raw_shift.to(device=target, dtype=self.dtype)
         self.raw_scale = self.raw_scale.to(device=target, dtype=self.dtype)
         self._prepared.clear()

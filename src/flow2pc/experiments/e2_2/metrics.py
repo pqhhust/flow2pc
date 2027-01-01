@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import inspect
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,13 +32,16 @@ import numpy as np
 import torch
 
 from flow2pc.experiments.e2_1.metrics import (
+    BANK_ROLLOUT_MODES,
     EM_DASH,
     _as_clean_2d_cpu,
+    _clear_teacher_caches,
     _mean_std,
     _move_if_supported,
     _release_teacher_gpu,
     count_unique_rows,
     format_mean_std,
+    resolve_bank_rollout_mode,
 )
 from flow2pc.experiments.e2_2.config import BANDWIDTH_M_MODES
 from flow2pc.experiments.e2_2.kde import (
@@ -134,6 +138,21 @@ def _derived_seed(*parts: int) -> int:
 def _sync(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
+
+
+def _move_student(obj: object, device: torch.device | str, dtype: torch.dtype | None = None) -> None:
+    mover = getattr(obj, "to", None)
+    if not callable(mover):
+        return
+    if dtype is not None:
+        try:
+            params = inspect.signature(mover).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "dtype" in params:
+            mover(device, dtype=dtype)
+            return
+    mover(device)
 
 
 @dataclass
@@ -289,8 +308,9 @@ def benchmark_conditional_queries(
     metadata: dict | None = None,
     bandwidth_m_mode: str = "effective",
     cv_max_points: int = 2000,
+    bank_rollout_mode: str = "auto",
 ) -> dict[str, list[dict]]:
-    """Run E2.2 and return `raw`, `per_seed`, `by_ratio`, `summary_detailed`, `table` rows."""
+    """Run E2.2 and return `raw`, `per_seed`, `by_ratio`, `by_time`, `summary_detailed`, `table` rows."""
     if not bundles or not times or not seeds:
         raise ValueError("bundles, times and seeds must be nonempty")
     if (
@@ -301,6 +321,8 @@ def benchmark_conditional_queries(
         raise ValueError("E2.2 kde_bank_sizes must contain only 1000")
     if bandwidth_m_mode not in BANDWIDTH_M_MODES:
         raise ValueError(f"bandwidth_m_mode must be one of {BANDWIDTH_M_MODES}")
+    if bank_rollout_mode not in BANK_ROLLOUT_MODES:
+        raise ValueError(f"bank_rollout_mode must be one of {BANK_ROLLOUT_MODES}")
     for name, value in (
         ("query_batch_size", query_batch_size),
         ("n_conditional_samples", n_conditional_samples),
@@ -358,6 +380,7 @@ def benchmark_conditional_queries(
     group_rows: list[dict] = []  # one row per (method, time, seed, |O| group)
     setup_rows: dict[tuple[str, int, int], dict] = {}  # (method, pos, seed) -> setup stats
     method_order: list[tuple[str, str, str, int]] = []  # (backbone, method, kind, bank size)
+    bundle_rollout_mode: dict[str, str] = {}
 
     for bundle in bundles:
         _move_if_supported(bundle.student, "cpu")
@@ -372,11 +395,17 @@ def benchmark_conditional_queries(
         method_order += [(backbone, kde_names[m], f"kde_{m}", m) for m in bank_sizes]
         method_order.append((backbone, student_name, "flow2pc", 0))
 
+        effective_rollout_mode = resolve_bank_rollout_mode(
+            bank_rollout_mode, len(t_models), bundle.teacher
+        )
+        bundle_rollout_mode[backbone] = effective_rollout_mode
+
         # Phase 1: separately timed & peak-VRAM measured Teacher ODE banks, stored on CPU.
-        bundle.teacher.sample(2, t_models[0], 2**32 - 1)  # untimed CUDA / kernel warm-up
-        teacher_cache = getattr(bundle.teacher, "_cache", None)
-        if isinstance(teacher_cache, dict):
-            teacher_cache.clear()
+        if effective_rollout_mode == "multi_time":
+            bundle.teacher.sample_many(2, t_models, 2**32 - 1)  # untimed CUDA / kernel warm-up
+        else:
+            bundle.teacher.sample(2, t_models[0], 2**32 - 1)  # untimed CUDA / kernel warm-up
+        _clear_teacher_caches(bundle.teacher)
         if is_cuda:
             gc.collect()
             torch.cuda.empty_cache()
@@ -385,25 +414,56 @@ def benchmark_conditional_queries(
         bank_time: dict[tuple[int, int, int], float] = {}
         bank_vram_gb: dict[tuple[int, int, int], float] = {}
         bank_unique: dict[tuple[int, int, int], int] = {}
-        for pos, t in enumerate(t_models):
+        if effective_rollout_mode == "multi_time":
             for seed in seed_list:
                 for m_size in bank_sizes:
                     _sync(target)
                     if is_cuda:
                         torch.cuda.reset_peak_memory_stats(target)
                     tic = time.perf_counter()
-                    bank = bundle.teacher.sample(m_size, t, seed)
+                    banks_list = bundle.teacher.sample_many(m_size, t_models, seed)
                     _sync(target)
-                    bank_time[(pos, seed, m_size)] = time.perf_counter() - tic
-                    bank_vram_gb[(pos, seed, m_size)] = (
+                    rollout_s = time.perf_counter() - tic
+                    ode_peak_gb = (
                         float(torch.cuda.max_memory_allocated(target)) / GIB if is_cuda else 0.0
                     )
-                    clean = _as_clean_2d_cpu(bank, dtype, f"{backbone}.sample(M={m_size}, t={t}, seed={seed})")
-                    del bank
-                    if clean.shape != (m_size, dim):
-                        raise ValueError(f"Teacher bank shape {tuple(clean.shape)} != {(m_size, dim)}")
-                    banks[(pos, seed, m_size)] = clean
-                    bank_unique[(pos, seed, m_size)] = count_unique_rows(clean)
+                    if len(banks_list) != len(t_models):
+                        raise ValueError(
+                            f"Teacher {backbone}.sample_many returned {len(banks_list)} banks, "
+                            f"expected {len(t_models)}"
+                        )
+                    share_s = rollout_s / float(len(t_models))
+                    for pos, bank in enumerate(banks_list):
+                        clean = _as_clean_2d_cpu(
+                            bank, dtype, f"{backbone}.sample_many(M={m_size}, t={t_models[pos]}, seed={seed})"
+                        )
+                        if clean.shape != (m_size, dim):
+                            raise ValueError(f"Teacher bank shape {tuple(clean.shape)} != {(m_size, dim)}")
+                        banks[(pos, seed, m_size)] = clean
+                        bank_time[(pos, seed, m_size)] = share_s
+                        bank_vram_gb[(pos, seed, m_size)] = ode_peak_gb
+                        bank_unique[(pos, seed, m_size)] = count_unique_rows(clean)
+                    del banks_list
+        else:
+            for pos, t in enumerate(t_models):
+                for seed in seed_list:
+                    for m_size in bank_sizes:
+                        _sync(target)
+                        if is_cuda:
+                            torch.cuda.reset_peak_memory_stats(target)
+                        tic = time.perf_counter()
+                        bank = bundle.teacher.sample(m_size, t, seed)
+                        _sync(target)
+                        bank_time[(pos, seed, m_size)] = time.perf_counter() - tic
+                        bank_vram_gb[(pos, seed, m_size)] = (
+                            float(torch.cuda.max_memory_allocated(target)) / GIB if is_cuda else 0.0
+                        )
+                        clean = _as_clean_2d_cpu(bank, dtype, f"{backbone}.sample(M={m_size}, t={t}, seed={seed})")
+                        del bank
+                        if clean.shape != (m_size, dim):
+                            raise ValueError(f"Teacher bank shape {tuple(clean.shape)} != {(m_size, dim)}")
+                        banks[(pos, seed, m_size)] = clean
+                        bank_unique[(pos, seed, m_size)] = count_unique_rows(clean)
         if release_teachers_after_sampling:
             _release_teacher_gpu(bundle.teacher, is_cuda)
 
@@ -467,22 +527,19 @@ def benchmark_conditional_queries(
                         torch.cuda.empty_cache()
         del banks
 
-        # Phase 2B: Flow2PC; setup = move frozen circuit to device + prepare time-t tensors.
+        # Phase 2B: Flow2PC; keep frozen circuit resident on device in matching `dtype` (symmetric
+        # with KDE, whose H2D bank transfer is outside the timer) and time per-t `prepare(t)`.
         student = bundle.student
-        _move_if_supported(student, target)  # untimed warm-up of kernels used by prepare()
+        original_dtype = getattr(student, "dtype", None)
+        _move_student(student, target, dtype)  # untimed move & kernel warm-up
         student.prepare(t_models[0])
         try:
             for pos, t in enumerate(t_models):
                 for seed in seed_list:
-                    _move_if_supported(student, "cpu")
                     if hasattr(student, "clear_cache"):
                         student.clear_cache()
-                    if is_cuda:
-                        gc.collect()
-                        torch.cuda.empty_cache()
                     _sync(target)
                     tic = time.perf_counter()
-                    _move_if_supported(student, target)
                     student.prepare(t)
                     _sync(target)
                     setup_s = time.perf_counter() - tic
@@ -521,7 +578,7 @@ def benchmark_conditional_queries(
                         )
                     del x_gpu, groups
         finally:
-            _move_if_supported(student, "cpu")
+            _move_student(student, "cpu", original_dtype)
             if is_cuda:
                 gc.collect()
                 torch.cuda.empty_cache()
@@ -530,6 +587,7 @@ def benchmark_conditional_queries(
         group_rows,
         setup_rows,
         method_order,
+        bundle_rollout_mode=bundle_rollout_mode,
         seed_list=seed_list,
         n_times=len(t_models),
         t_models=t_models,
@@ -559,6 +617,7 @@ def _aggregate(
     setup_rows,
     method_order,
     *,
+    bundle_rollout_mode,
     seed_list,
     n_times,
     t_models,
@@ -663,6 +722,7 @@ def _aggregate(
                     "bank_setup_time_s": float(np.mean([s["bank_setup_time_s"] for s in setups])),
                     "bandwidth_selection_time_s": float(np.mean([s["bandwidth_selection_time_s"] for s in setups])),
                     "setup_time_s": setup_s,
+                    "bank_rollout_mode": bundle_rollout_mode[backbone],
                     "query_loop_time_s": loop_s,
                     "cold_total_time_s": setup_s + loop_s,
                     "static_bytes": int(max(s["static_bytes"] for s in setups)),
@@ -773,6 +833,134 @@ def _aggregate(
                 }
             )
 
+    # Breakdown by time t in T.
+    by_time: list[dict] = []
+    for pos in range(n_times):
+        for backbone, method, kind, bank_size in method_order:
+            t_vals: dict[str, list] = {
+                k: []
+                for k in (
+                    "rmse",
+                    "mae",
+                    "lat",
+                    "spd",
+                    "cold_lat",
+                    "cold_spd",
+                    "samp",
+                    "sspd",
+                    "bank_setup",
+                    "bw_sel",
+                    "setup",
+                    "vram",
+                    "ode_vram",
+                    "cold_vram",
+                )
+            }
+            uniq_t, meff_t = [], []
+            for seed in seed_list:
+                rt = rows_for(method, seed=seed, pos=pos)
+                ref_rt = rows_for(ref_name[backbone], seed=seed, pos=pos)
+                st = setup_rows[(method, pos, seed)]
+                ref_st = setup_rows[(ref_name[backbone], pos, seed)]
+                t_vals["rmse"].append(float(np.mean([r["cond_rmse"] for r in rt])))
+                t_vals["mae"].append(float(np.mean([r["cond_mae"] for r in rt])))
+                lat = _ms_per_point(rt, "infer_elapsed_s")
+                samp = _ms_per_point(rt, "sampling_elapsed_s")
+                total_pts_t = int(sum(r["n_points"] for r in rt))
+                total_infer_s_t = float(sum(r["infer_elapsed_s"] for r in rt))
+                cold_lat = 1000.0 * (float(st["setup_time_s"]) + total_infer_s_t) / float(total_pts_t)
+
+                ref_lat = _ms_per_point(ref_rt, "infer_elapsed_s")
+                ref_samp = _ms_per_point(ref_rt, "sampling_elapsed_s")
+                ref_total_pts_t = int(sum(r["n_points"] for r in ref_rt))
+                ref_total_infer_s_t = float(sum(r["infer_elapsed_s"] for r in ref_rt))
+                ref_cold_lat = (
+                    1000.0 * (float(ref_st["setup_time_s"]) + ref_total_infer_s_t) / float(ref_total_pts_t)
+                )
+
+                t_vals["lat"].append(lat)
+                t_vals["cold_lat"].append(cold_lat)
+                t_vals["samp"].append(samp)
+                t_vals["spd"].append(ref_lat / lat if lat > 0.0 else None)
+                t_vals["cold_spd"].append(ref_cold_lat / cold_lat if cold_lat > 0.0 else None)
+                t_vals["sspd"].append(ref_samp / samp if samp > 0.0 else None)
+                t_vals["bank_setup"].append(float(st["bank_setup_time_s"]))
+                t_vals["bw_sel"].append(float(st["bandwidth_selection_time_s"]))
+                t_vals["setup"].append(float(st["setup_time_s"]))
+
+                infer_dyn = max(r["infer_dynamic_bytes"] for r in rt)
+                samp_dyn = max(r["sampling_dynamic_bytes"] for r in rt)
+                q_vram = (st["static_bytes"] + max(infer_dyn, samp_dyn)) / GIB
+                ode_vram = float(st["ode_bank_peak_vram_gb"])
+                t_vals["vram"].append(q_vram)
+                t_vals["ode_vram"].append(ode_vram)
+                t_vals["cold_vram"].append(float(max(ode_vram, q_vram)))
+                if st["n_unique_bank"] is not None:
+                    uniq_t.append(st["n_unique_bank"])
+                m_val = m_eff_of(rt)
+                if m_val is not None:
+                    meff_t.append(m_val)
+            stats_t = {k: _mean_std(v, ddof=std_ddof) for k, v in t_vals.items()}
+            by_time.append(
+                {
+                    **extra,
+                    "backbone": backbone,
+                    "method": method,
+                    "method_kind": kind,
+                    "bank_size": bank_size,
+                    "time_index": t_idx[pos],
+                    "model_time": t_models[pos],
+                    "physical_time": t_phys[pos],
+                    "state_dim": dim,
+                    "n_seeds": len(seed_list),
+                    "bank_rollout_mode": bundle_rollout_mode[backbone],
+                    "cond_rmse_mean": stats_t["rmse"][0],
+                    "cond_rmse_std": stats_t["rmse"][1],
+                    "cond_rmse_formatted": format_mean_std(*stats_t["rmse"], precision=4),
+                    "cond_mae_mean": stats_t["mae"][0],
+                    "cond_mae_std": stats_t["mae"][1],
+                    "cond_mae_formatted": format_mean_std(*stats_t["mae"], precision=4),
+                    "infer_latency_ms_mean": stats_t["lat"][0],
+                    "infer_latency_ms_std": stats_t["lat"][1],
+                    "infer_latency_ms_formatted": format_mean_std(*stats_t["lat"], precision=5),
+                    "infer_speedup_mean": stats_t["spd"][0],
+                    "infer_speedup_std": stats_t["spd"][1],
+                    "infer_speedup_formatted": format_mean_std(*stats_t["spd"], precision=2, suffix="×"),
+                    "cold_infer_latency_ms_mean": stats_t["cold_lat"][0],
+                    "cold_infer_latency_ms_std": stats_t["cold_lat"][1],
+                    "cold_infer_latency_ms_formatted": format_mean_std(*stats_t["cold_lat"], precision=5),
+                    "cold_infer_speedup_mean": stats_t["cold_spd"][0],
+                    "cold_infer_speedup_std": stats_t["cold_spd"][1],
+                    "cold_infer_speedup_formatted": format_mean_std(
+                        *stats_t["cold_spd"], precision=2, suffix="×"
+                    ),
+                    "sampling_time_ms_mean": stats_t["samp"][0],
+                    "sampling_time_ms_std": stats_t["samp"][1],
+                    "sampling_time_ms_formatted": format_mean_std(*stats_t["samp"], precision=5),
+                    "sampling_speedup_mean": stats_t["sspd"][0],
+                    "sampling_speedup_std": stats_t["sspd"][1],
+                    "sampling_speedup_formatted": format_mean_std(*stats_t["sspd"], precision=2, suffix="×"),
+                    "bank_setup_time_s_mean": stats_t["bank_setup"][0],
+                    "bank_setup_time_s_std": stats_t["bank_setup"][1],
+                    "bandwidth_selection_time_s_mean": stats_t["bw_sel"][0],
+                    "bandwidth_selection_time_s_std": stats_t["bw_sel"][1],
+                    "setup_time_s_mean": stats_t["setup"][0],
+                    "setup_time_s_std": stats_t["setup"][1],
+                    "setup_time_s_formatted": format_mean_std(*stats_t["setup"], precision=4),
+                    "peak_vram_gb_mean": stats_t["vram"][0],
+                    "peak_vram_gb_std": stats_t["vram"][1],
+                    "peak_vram_gb_formatted": format_mean_std(*stats_t["vram"], precision=4),
+                    "ode_bank_peak_vram_gb_mean": stats_t["ode_vram"][0],
+                    "ode_bank_peak_vram_gb_std": stats_t["ode_vram"][1],
+                    "cold_vram_gb_mean": stats_t["cold_vram"][0],
+                    "cold_vram_gb_std": stats_t["cold_vram"][1],
+                    "cold_vram_gb_formatted": format_mean_std(*stats_t["cold_vram"], precision=4),
+                    "n_unique_bank": float(np.mean(uniq_t)) if uniq_t else None,
+                    "effective_m": float(np.mean(meff_t)) if meff_t else None,
+                    "bandwidth_m_mode": settings["bandwidth_m_mode"] if kind != "flow2pc" else None,
+                }
+            )
+
     # Final Table 4 (mean ± std over seeds) plus a numeric detailed summary.
     detailed: list[dict] = []
     table: list[dict] = []
@@ -808,6 +996,7 @@ def _aggregate(
         row["static_bytes"] = int(max(r["static_bytes"] for r in group))
         row["n_unique_bank"] = float(np.mean(uniq)) if uniq else None
         row["effective_m"] = float(np.mean(meff)) if meff else None
+        row["bank_rollout_mode"] = bundle_rollout_mode[backbone]
         row.update(settings)
         detailed.append(row)
         table.append(
@@ -826,7 +1015,14 @@ def _aggregate(
                 "Cold_VRAM_GB": format_mean_std(*stats["cold_vram_gb"], precision=4),
             }
         )
-    return {"raw": raw, "per_seed": per_seed, "by_ratio": by_ratio, "summary_detailed": detailed, "table": table}
+    return {
+        "raw": raw,
+        "per_seed": per_seed,
+        "by_ratio": by_ratio,
+        "by_time": by_time,
+        "summary_detailed": detailed,
+        "table": table,
+    }
 
 
 def write_outputs(output_dir: str | Path, results: dict[str, list[dict]]) -> None:
@@ -834,6 +1030,8 @@ def write_outputs(output_dir: str | Path, results: dict[str, list[dict]]) -> Non
     out.mkdir(parents=True, exist_ok=True)
     write_csv(out / "summary.csv", results["table"])  # Table 4
     write_csv(out / "by_ratio.csv", results["by_ratio"])
+    if "by_time" in results:
+        write_csv(out / "by_time.csv", results["by_time"])
     write_csv(out / "summary_detailed.csv", results["summary_detailed"])
     write_csv(out / "per_seed.csv", results["per_seed"])
     write_csv(out / "raw_records.csv", results["raw"])

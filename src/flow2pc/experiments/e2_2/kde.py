@@ -58,9 +58,10 @@ def kde_conditional_weights(
     x_obs = x[:, mask_bool]
     s_obs = bank[:, mask_bool]
     obs_dim = s_obs.shape[1]
-    if not effective_m >= 1.0:
-        raise ValueError("effective_m must be >= 1")
-    h_obs = float(effective_m) ** (-1.0 / float(obs_dim + 4)) * _bank_std(s_obs)
+    m_val = float(effective_m)
+    if not (math.isfinite(m_val) and m_val > 0.0):
+        raise ValueError(f"effective_m must be finite and > 0, got {effective_m!r}")
+    h_obs = math.exp(-math.log(m_val) / float(obs_dim + 4)) * _bank_std(s_obs)
     sq_dist = torch.cdist(
         x_obs / h_obs,
         s_obs / h_obs,
@@ -95,7 +96,7 @@ def kde_conditional_sample(
     weights = kde_conditional_weights(x, bank, mask_bool, effective_m)
     s_hid = bank[:, ~mask_bool]
     dim = bank.shape[1]
-    h_hid = float(effective_m) ** (-1.0 / float(dim + 4)) * _bank_std(s_hid)
+    h_hid = math.exp(-math.log(float(effective_m)) / float(dim + 4)) * _bank_std(s_hid)
     indices = torch.multinomial(weights, int(n_samples), replacement=True, generator=generator)
     centers = s_hid[indices]  # [B, S, |U|]
     noise = torch.randn(
@@ -149,7 +150,10 @@ def cv_effective_count(
             scores[k] += torch.where(torch.isfinite(loo), loo, torch.full_like(loo, -1e30)).sum()
     best = int(torch.argmax(scores))
     c_star = float(CV_MULTIPLIERS[best])
-    return float(n_unique) * c_star ** (-(obs_dim + 4)), c_star
+    m_eff = float(n_unique) * c_star ** (-(obs_dim + 4))
+    # Guard against float64 underflow to 0.0 on extreme dimensions while preserving exact c*.
+    m_eff = max(m_eff, float(np.finfo(np.float64).tiny))
+    return m_eff, c_star
 
 
 def effective_bank_count(mode: str, *, bank_size: int, n_unique: int) -> float | None:

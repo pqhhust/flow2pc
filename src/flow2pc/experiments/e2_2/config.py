@@ -39,6 +39,10 @@ DEFAULTS = {
     "cv_max_points": 2000,
     # Upper bound on [B, S, nodes, H] elements materialized per HCLT sampling step.
     "pc_sample_chunk_elements": 2**26,
+    # "auto" uses one shared ODE rollout across all evaluated times when |T_eval| > 1
+    # (and single-time on-demand rollout when |T_eval| == 1); "multi_time" forces shared
+    # multi-time rollout; "single_time" forces per-time on-demand rollout from t_0.
+    "bank_rollout_mode": "auto",
 }
 
 
@@ -114,6 +118,8 @@ def resolve(value: dict) -> dict:
         raise ValueError("evaluation.reference_split must be protocol, test, val, or all")
     if result["bandwidth_m_mode"] not in BANDWIDTH_M_MODES:
         raise ValueError(f"evaluation.bandwidth_m_mode must be one of {BANDWIDTH_M_MODES}")
+    if result["bank_rollout_mode"] not in ("auto", "multi_time", "single_time"):
+        raise ValueError("evaluation.bank_rollout_mode must be auto, multi_time, or single_time")
 
     indices = result["time_indices"]
     if indices is not None and (
